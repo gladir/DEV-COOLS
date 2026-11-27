@@ -171,7 +171,7 @@ Var
  Nodes, DraftNodes: Array[0..MAX_NODES-1] Of TNode;
  Results: Array[1..MAX_RESULTS] Of TResult;
  NodeCount, Selected, TreeTop, ResultCount, ResultTop: Integer;
- SW, SH, SplitX, FocusField, OpenMenu: Integer;
+ SW, SH, SplitX, FocusField, OpenMenu, HoverMenu, HoverItem: Integer;
  MenuX: Array[0..5] Of Integer;
  MenuTitles: Array[0..5] Of String[12];
  PlanPath, StatusText: String;
@@ -704,6 +704,39 @@ Begin
  End;
 End;
 
+Function MenuTitleAt(X,Y: Integer): Integer;
+Var J: Integer;
+Begin
+ MenuTitleAt:=-1;
+ If (Y<22) Or (Y>=46) Then Exit;
+ For J:=0 To 5 Do
+  If (X>=MenuX[J]-4) And (X<MenuX[J]+Length(MenuTitles[J])*8+12) Then Begin
+   MenuTitleAt:=J; Exit;
+  End;
+End;
+
+Function MenuItemAt(X,Y,M: Integer): Integer;
+Var LeftX,J: Integer;
+Begin
+ MenuItemAt:=-1; If (M<0) Or (M>5) Then Exit;
+ LeftX:=MenuX[M]; If LeftX+232>SW Then LeftX:=SW-232;
+ If (X<LeftX+2) Or (X>=LeftX+230) Or (Y<48) Then Exit;
+ J:=(Y-48) Div 24;
+ If J<MenuCount(M) Then MenuItemAt:=J;
+End;
+
+Procedure UpdateMenuHover(X,Y: Integer);
+Var M,Item,OldMenu: Integer;
+Begin
+ M:=MenuTitleAt(X,Y); OldMenu:=OpenMenu;
+ { An open menu follows the mouse across the menu bar, like PAINT. }
+ If (OpenMenu>=0) And (M>=0) Then OpenMenu:=M;
+ Item:=MenuItemAt(X,Y,OpenMenu);
+ If (M<>HoverMenu) Or (Item<>HoverItem) Or (OldMenu<>OpenMenu) Then Begin
+  HoverMenu:=M; HoverItem:=Item; DrawUI;
+ End;
+End;
+
 Procedure DrawUI;
 Var J,Y,RH,Indent,K,C,Base: Integer; S: String;
 Begin
@@ -712,7 +745,13 @@ Begin
  Box(0,0,SW,22,Blue);
  S:='PMeter - '+Nodes[0].Name; If Changed Then S:=S+' *';
  Txt(8,7,White,Fit(S,SW-16));
- For J:=0 To 5 Do Txt(MenuX[J],30,Black,MenuTitles[J]);
+ For J:=0 To 5 Do Begin
+  C:=Black;
+  If (J=OpenMenu) Or (J=HoverMenu) Then Begin
+   Box(MenuX[J]-4,24,Length(MenuTitles[J])*8+16,20,Blue); C:=White;
+  End;
+  Txt(MenuX[J],30,C,MenuTitles[J]);
+ End;
  SetColor(DarkGray); Line(0,46,SW,46);
  For J:=0 To 10 Do Begin
   Button(5+J*34,50,30,''); DrawIcon(6+J*34,50,J);
@@ -757,7 +796,11 @@ Begin
   Y:=46; J:=MenuX[OpenMenu]; If J+232>SW Then J:=SW-232;
   Box(J,Y,232,MenuCount(OpenMenu)*24+4,LightGray);
   SetColor(Black); Rectangle(J,Y,J+232,Y+MenuCount(OpenMenu)*24+4);
-  For K:=0 To MenuCount(OpenMenu)-1 Do Txt(J+10,Y+10+K*24,Black,MenuLabel(OpenMenu,K));
+  For K:=0 To MenuCount(OpenMenu)-1 Do Begin
+   C:=Black;
+   If K=HoverItem Then Begin Box(J+2,Y+2+K*24,228,24,Blue); C:=White; End;
+   Txt(J+10,Y+10+K*24,C,MenuLabel(OpenMenu,K));
+  End;
  End;
  MouseShow;
 End;
@@ -848,7 +891,7 @@ End;
 
 Procedure Action(Cmd: Integer);
 Begin
- OpenMenu:=-1;
+ OpenMenu:=-1; HoverItem:=-1;
  Case Cmd Of
   0:Begin If Changed Then If Not Confirm('Abandonner les modifications ?') Then Exit; NewPlan; End;
   1:LoadPlan;
@@ -889,18 +932,17 @@ Begin
 End;
 
 Procedure Click(X,Y: Integer);
-Var J,M,LeftX,Hit: Integer;
+Var J,M,Hit: Integer;
 Begin
- If (Y>=22) And (Y<46) Then Begin
-  For J:=0 To 5 Do If (X>=MenuX[J]-4) And (X<MenuX[J]+Length(MenuTitles[J])*8+12) Then Begin
-   If OpenMenu=J Then OpenMenu:=-1 Else OpenMenu:=J; DrawUI; Exit;
-  End;
+ J:=MenuTitleAt(X,Y);
+ If J>=0 Then Begin
+  If OpenMenu=J Then OpenMenu:=-1 Else OpenMenu:=J;
+  HoverItem:=-1; DrawUI; Exit;
  End;
  If OpenMenu>=0 Then Begin
-  M:=OpenMenu; LeftX:=MenuX[M]; If LeftX+232>SW Then LeftX:=SW-232;
-  Hit:=(Y-50) Div 24;
-  OpenMenu:=-1;
-  If (X>=LeftX) And (X<=LeftX+232) And (Y>=50) And (Hit>=0) And (Hit<MenuCount(M)) Then MenuAction(M,Hit);
+  M:=OpenMenu; Hit:=MenuItemAt(X,Y,M);
+  OpenMenu:=-1; HoverItem:=-1;
+  If Hit>=0 Then MenuAction(M,Hit);
   DrawUI; Exit;
  End;
  If (Y>=50) And (Y<=74) And (X>=5) And (X<379) Then Begin
@@ -959,7 +1001,7 @@ End;
 Procedure RunGUI;
 Var X,Y,B,J,MXPos,Hover: Integer; S: String;
 Begin
- GraphStart; NewPlan; OpenMenu:=-1; AppDone:=False; PrevMouse:=0; LastHover:=-1;
+ GraphStart; NewPlan; OpenMenu:=-1; HoverMenu:=-1; HoverItem:=-1; AppDone:=False; PrevMouse:=0; LastHover:=-1;
  MenuTitles[0]:='Fichier'; MenuTitles[1]:='Edition'; MenuTitles[2]:='Ajouter';
  MenuTitles[3]:='Execution'; MenuTitles[4]:='Resultats'; MenuTitles[5]:='?';
  MXPos:=10; For J:=0 To 5 Do Begin MenuX[J]:=MXPos; Inc(MXPos,Length(MenuTitles[J])*8+24); End;
@@ -967,6 +1009,7 @@ Begin
  Repeat
   If KeyPressed Then Keyboard;
   MouseRead(X,Y,B);
+  UpdateMenuHover(X,Y);
   If ((B And 1)<>0) And ((PrevMouse And 1)=0) Then Click(X,Y);
   Hover:=-1;
   If (Y>=50) And (Y<=74) And (X>=5) And (X<379) Then Hover:=(X-5) Div 34;
