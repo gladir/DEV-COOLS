@@ -295,18 +295,169 @@ Begin
  PrevMouse:=0; Prompt:=OK; DrawUI;
 End;
 
+{ Illustration vectorielle BGI, sans ressource ni unite supplementaire. }
+Procedure DrawAboutRace(CX, Y: Integer);
+Var J,PC,LastPX,LastPY: Integer;
+    Shape: Array[1..100] Of PointType;
+
+ Procedure Oval(X,CY,RX,RY,C: Integer);
+ Begin SetColor(C); SetFillStyle(SolidFill,C); FillEllipse(X,CY,RX,RY); End;
+
+ Procedure Stroke(X1,Y1,X2,Y2,C: Integer);
+ Begin SetColor(C); Line(CX+X1,Y+Y1,CX+X2,Y+Y2); End;
+
+ { Coordinates follow the supplied side-profile SVG, reduced to BGI pixels. }
+ Function CarX(A: Integer): Integer;
+ Begin CarX:=CX-260+LongInt(A)*29 Div 100; End;
+
+ Function CarY(A: Integer): Integer;
+ Begin CarY:=Y+40+LongInt(A)*29 Div 100; End;
+
+ Procedure P(A,B: Integer);
+ Begin
+  If PC<100 Then Begin
+   Inc(PC); Shape[PC].X:=CarX(A); Shape[PC].Y:=CarY(B);
+  End;
+  LastPX:=A; LastPY:=B;
+ End;
+
+ Procedure Q(AX,AY,BX,BY: Integer);
+ Var T,SX,SY: Integer; PX,PY: LongInt;
+ Begin
+  SX:=LastPX; SY:=LastPY;
+  For T:=1 To 8 Do Begin
+   PX:=LongInt(8-T)*(8-T)*SX+LongInt(2*T)*(8-T)*AX+LongInt(T)*T*BX;
+   PY:=LongInt(8-T)*(8-T)*SY+LongInt(2*T)*(8-T)*AY+LongInt(T)*T*BY;
+   P(PX Div 64,PY Div 64);
+  End;
+ End;
+
+ Procedure Paint(C: Integer);
+ Begin SetColor(Black); SetFillStyle(SolidFill,C); FillPoly(PC,Shape); PC:=0; End;
+
+ Procedure CarLine(X1,Y1,X2,Y2,C: Integer);
+ Begin SetColor(C); Line(CarX(X1),CarY(Y1),CarX(X2),CarY(Y2)); End;
+
+ Procedure Wheel(AX,AY,R: Integer);
+ Var WX,WY,Rad,K,DX,DY: Integer;
+ Begin
+  WX:=CarX(AX); WY:=CarY(AY); Rad:=R*29 Div 100;
+  Oval(WX,WY,Rad,Rad,Black);
+  SetColor(DarkGray); Circle(WX,WY,Rad-2);
+  SetColor(Yellow); Arc(WX,WY,35,300,Rad-4);
+  Oval(WX,WY,Rad-8,Rad-8,DarkGray);
+  SetColor(LightGray); Circle(WX,WY,Rad-8);
+  For K:=0 To 7 Do Begin
+   DX:=Round(Cos(K*Pi/4)*(Rad-9)); DY:=Round(Sin(K*Pi/4)*(Rad-9));
+   Line(WX,WY,WX+DX,WY+DY);
+  End;
+  Oval(WX,WY,4,4,Black); Oval(WX,WY,2,2,LightGray);
+  SetColor(LightGray); Arc(WX,WY,65,145,Rad-1);
+ End;
+
+Begin
+ { Track and sky. The observer stands behind the track edge. }
+ Box(CX-264,Y,528,154,LightCyan);
+ Box(CX-264,Y+93,528,15,Green);
+ Box(CX-264,Y+108,528,46,DarkGray);
+ For J:=0 To 10 Do Box(CX-258+J*48,Y+139,26,3,White);
+ For J:=0 To 25 Do
+  If Odd(J) Then Box(CX-264+J*20,Y+105,20,5,White)
+  Else Box(CX-264+J*20,Y+105,20,5,Red);
+ { Speed streaks behind the car, which travels to the right. }
+ Stroke(-254,75,-210,75,White); Stroke(-247,86,-199,86,White);
+ Stroke(-257,98,-217,98,White);
+ { Low floor and independent rear wing; no wheel arches. }
+ PC:=0; P(112,240); P(226,225); P(651,225); P(748,244);
+ P(907,252); P(907,263); P(125,260); Paint(Black);
+ P(77,83); P(205,83); P(192,100); P(78,100); Paint(DarkGray);
+ P(145,112); P(160,112); P(177,224); P(160,224); Paint(Black);
+ P(72,69); P(94,69); P(94,149); P(72,149); Paint(Red);
+ CarLine(94,75,200,75,White); CarLine(96,108,184,108,DarkGray);
+ { Smooth engine cover, sidepods and long tapered nose. }
+ P(125,229); Q(185,194,270,174); P(318,116); Q(342,94,382,99);
+ Q(404,101,417,110); P(453,151); P(477,157); P(505,184);
+ Q(548,186,575,188); Q(614,198,642,206); P(722,211);
+ Q(780,224,816,231); P(914,239); Q(924,242,924,250);
+ Q(871,256,804,253); P(680,241); P(564,239); P(493,253);
+ P(264,253); Q(187,249,125,229); Paint(Red);
+ P(350,101); Q(370,91,392,103); P(401,113); P(350,113); Paint(Black);
+ P(270,194); Q(344,177,421,182); P(477,193); Q(464,212,451,231);
+ P(291,231); Q(277,219,270,194); Paint(Red);
+ CarLine(290,233,449,233,Brown);
+ P(438,184); P(479,192); P(467,205); P(435,201); Paint(Black);
+ P(245,216); Q(320,199,365,197); P(418,197);
+ P(363,207); P(260,228); Paint(White);
+ CarLine(287,165,324,121,LightRed); CarLine(324,121,345,112,LightRed);
+ { Recessed cockpit, helmet, visor and curved halo safety bar. }
+ P(418,151); Q(450,146,477,157); P(505,184); P(460,184); P(436,170); Paint(Black);
+ P(442,156); Q(434,134,450,126); Q(474,115,484,138);
+ P(482,158); Paint(Yellow);
+ P(460,135); P(483,133); P(484,144); P(461,147); Paint(Black);
+ P(424,166); P(432,145); Q(455,139,486,147); P(511,185);
+ P(504,185); P(482,154); Q(455,146,438,151); P(431,168); Paint(DarkGray);
+ { Exposed suspension arms join the chassis to each wheel hub. }
+ CarLine(282,203,229,248,Black); CarLine(314,234,229,248,LightGray);
+ CarLine(661,218,794,260,Black); CarLine(687,245,794,224,Black);
+ CarLine(661,220,794,262,DarkGray);
+ { Multi-element front wing and vertical endplate. }
+ P(834,257); P(932,247); P(952,254); P(946,270); P(831,270); Paint(Black);
+ P(849,251); P(919,244); P(919,252); P(849,261); Paint(Red);
+ CarLine(837,265,937,257,LightGray);
+ P(922,225); P(942,225); P(942,270); P(922,270); Paint(Red);
+ CarLine(926,231,938,231,White);
+ Txt(CarX(367),CarY(211),White,'01');
+ { Foreground wheels are drawn LAST, outside the bodywork. }
+ Wheel(229,248,73); Wheel(794,260,61);
+ { Observer in profile: cap, eye and nose face the passing car. }
+ Oval(CX+218,Y+43,16,21,Brown);
+ Oval(CX+214,Y+42,13,18,Yellow);
+ Box(CX+196,Y+40,8,8,Yellow);
+ Box(CX+203,Y+59,15,10,Yellow);
+ Oval(CX+218,Y+25,20,8,Blue); Box(CX+188,Y+28,33,4,Blue);
+ SetColor(Black); Circle(CX+205,Y+39,1);
+ Stroke(199,50,207,51,Black);
+ Box(CX+204,Y+68,34,60,Blue);
+ For J:=0 To 10 Do Begin
+  { Both forearms extend toward the stopwatch in front of him. }
+  Stroke(207,73+J,177,94+J,Blue);
+  Stroke(232,79+J,211,115+J,Blue);
+  Stroke(211,115+J,143,107+J,Yellow);
+  Stroke(177,94+J,173,81+J,Yellow);
+ End;
+ Box(CX+207,Y+128,11,26,Black); Box(CX+226,Y+128,11,26,Black);
+ { Large stopwatch, held at both sides; crown and thumb press above. }
+ Box(CX+145,Y+39,10,9,Black); Box(CX+141,Y+36,18,5,DarkGray);
+ Oval(CX+150,Y+77,30,31,Black);
+ Oval(CX+150,Y+77,27,28,White);
+ SetColor(Blue); Circle(CX+150,Y+77,24);
+ Stroke(150,53,150,58,Black); Stroke(150,96,150,101,Black);
+ Stroke(126,77,131,77,Black); Stroke(169,77,174,77,Black);
+ Stroke(150,77,150,61,Red); Stroke(150,77,162,83,Black);
+ Oval(CX+150,Y+77,2,2,Black);
+ { Fingers overlap the case so the grip is visible. }
+ Oval(CX+175,Y+75,6,11,Yellow);
+ Oval(CX+133,Y+100,10,5,Yellow);
+ Stroke(171,71,178,72,Brown); Stroke(171,75,178,76,Brown);
+ Stroke(129,98,137,99,Brown); Stroke(129,102,137,103,Brown);
+ SetColor(DarkGray); Rectangle(CX-264,Y,CX+263,Y+153);
+End;
+
+
 Procedure Notice(Title, MessageText: String);
-Var X,Y,W,H,J,Start,Row,MX,MY,B,PB: Integer; K: Char; Done: Boolean;
+Var X,Y,W,H,J,Start,Row,MX,MY,B,PB,ArtH: Integer; K: Char; Done: Boolean;
 Begin
  W:=SW-60; If W>600 Then W:=600;
- H:=90; For J:=1 To Length(MessageText) Do If MessageText[J]=#10 Then Inc(H,18);
+ ArtH:=0; If Title='A propos de PMeter' Then ArtH:=168;
+ H:=90+ArtH; For J:=1 To Length(MessageText) Do If MessageText[J]=#10 Then Inc(H,18);
  X:=(SW-W) Div 2; Y:=(SH-H) Div 2;
  MouseHide; Box(X,Y,W,H,LightGray); SetColor(Black); Rectangle(X,Y,X+W,Y+H);
  Box(X+1,Y+1,W-1,20,Blue); Txt(X+8,Y+6,White,Title);
+ If ArtH>0 Then DrawAboutRace(X+W Div 2,Y+27);
  Start:=1; Row:=0;
  For J:=1 To Length(MessageText)+1 Do
   If (J>Length(MessageText)) Or (MessageText[J]=#10) Then Begin
-   Txt(X+14,Y+34+Row*18,Black,Fit(Copy(MessageText,Start,J-Start),W-28));
+   Txt(X+14,Y+34+ArtH+Row*18,Black,Fit(Copy(MessageText,Start,J-Start),W-28));
    Start:=J+1; Inc(Row);
   End;
  Button(X+W Div 2-35,Y+H-32,70,'OK'); MouseShow;
