@@ -30,17 +30,27 @@
       agrege CSV, resume periodique (summariser) comme JMeter.
   10. Statistiques : moyenne, mediane, 90e/95e/99e centiles, min, max,
       erreurs, debit, Ko/s, APDEX, tableau des erreurs.
-  11. Graphiques : console (texte), tableau de bord HTML/SVG, fenetre
-      graphique GDI sous Windows, mode VGA 640x480 sous DOS.
+  11. Graphiques : console (texte), tableau de bord HTML/SVG et
+      graphiques de l'interface graphique (unite Graph).
   12. Generation du rapport a partir d'un fichier JTL existant
       (y compris un fichier produit par Apache JMeter).
-  13. Menu interactif, assistant de test d'URL, criteres de reussite
-      pour l'integration continue (/MAXERROR, /MAXAVG).
+  13. Interface graphique (unite Graph : Windows, DOS, ou Linux avec
+      -dPMPTC) : arbre du plan, menus deroulants, barre d'outils, menu
+      contextuel, couper/copier/coller, glisser-deposer, annulation,
+      ajout de tous les types d'elements, panneau des proprietes,
+      recepteurs (rapport de synthese, rapport agrege, arbre de
+      resultats, graphiques), boites de dialogue de fichiers, de
+      recherche/remplacement, de preferences et assistants. Toute
+      l'interface est dessinee avec l'unite Graph.
+  14. Menu interactif en mode texte (/MENU), assistant de test d'URL,
+      criteres de reussite pour l'integration continue (/MAXERROR,
+      /MAXAVG).
 
-  Aucune unite autre que DOS n'est utilisee : les API natives (Winsock,
-  WinInet, Kernel32, User32, GDI32, Shell32 sous Windows ; libc et
-  libssl sous Unix ; BIOS/VGA sous DOS) sont declarees directement dans
-  des directives de compilation conditionnelle.
+  Seules les unites DOS et Graph (interface graphique) sont utilisees :
+  les API natives (Winsock, WinInet, Kernel32, Shell32 et le
+  presse-papiers de User32 sous Windows ; libc et libssl sous Unix)
+  sont declarees directement dans des directives de compilation
+  conditionnelle.
 *)
 
 Program PMETER;
@@ -61,13 +71,29 @@ Program PMETER;
  {$M 16384,0,262144}
 {$ENDIF}
 
+{ Interface graphique (unite Graph) : Windows, DOS (Turbo Pascal, Free
+  Pascal go32v2 ou msdos). Sous Unix, definir PMPTC pour utiliser les
+  unites ptcGraph, ptcCrt et ptcMouse de Free Pascal (avec cthreads). }
+{$IFDEF GO32V2}
+ {$DEFINE PMGUI}
+{$ENDIF}
 {$IFDEF MSDOS}
- {$IFNDEF FPC}
-  {$DEFINE PMVGA}
+ {$DEFINE PMGUI}
+{$ENDIF}
+{$IFDEF PMPTC}
+ {$DEFINE PMGUI}
+{$ENDIF}
+{$IFDEF PMGUI}
+ {$IFDEF WINDOWS}
+  {$DEFINE PMWINGUI}
+ {$ELSE}
+  {$IFNDEF PMPTC}
+   {$DEFINE PMDOSGUI}
+  {$ENDIF}
  {$ENDIF}
 {$ENDIF}
 
-Uses DOS;
+Uses {$IFDEF PMPTC}cthreads,{$ENDIF}DOS{$IFDEF PMGUI}{$IFDEF PMPTC},ptcGraph,ptcCrt,ptcMouse{$ELSE},Graph{$ENDIF}{$ENDIF};
 
 Const
  PMeterVersion='2.00';
@@ -115,6 +141,15 @@ Const
  xkBoundary=30;
  xkJson=31;
  xkHeader=32;
+  { Recepteurs (Listeners) }
+ lkSummary=40;
+ lkAggregate=41;
+ lkTree=42;
+ lkGraph=43;
+ lkWriter=44;
+ lkHtml=45;
+ lkFirst=40;
+ lkLast=45;
 
   { Politique en cas d'erreur d'un echantillon }
  oeContinue=0;
@@ -127,6 +162,7 @@ Const
  tkConstant=1;
  tkUniform=2;
  tkGaussian=3;
+ tkOff=$80;        { Bit indiquant une minuterie desactivee }
 
   { Modes de corps de reponse HTTP }
  bmNone=0;
@@ -149,8 +185,7 @@ Const
   { Moteurs de rendu graphique }
  gbText=0;
  gbSvg=1;
- gbGdi=2;
- gbVga=3;
+ gbBgi=2;      { Unite Graph (interface graphique) }
 
   { Types de graphiques }
  gkRespTime=1;
@@ -175,13 +210,15 @@ Type
  {$ENDIF}
  PByteArr=^TByteArr;
 
- TStepKind=(skHttp,skTcp,skFile,skExec,skPause,skTxBegin,skTxEnd,skDns);
+ TStepKind=(skHttp,skTcp,skFile,skExec,skPause,skTxBegin,skTxEnd,skDns,
+            skOnce,skIf,skLoop,skWhile,skSimple,skCtlEnd);
 
  PItem=^TItem;
  TItem=Record
   Kind:Byte;
   A,B,C,D:PStr;
   N:LongInt;
+  Off:Boolean;       { Element desactive }
   Next:PItem;
  End;
 
@@ -217,7 +254,10 @@ Type
   ReadResp:Boolean;
   NeedBody:Boolean;
   LabelIdx:Integer;  { -1 = nom dynamique }
-  TxMatch:Integer;   { Index de l'element correspondant de transaction }
+  TxMatch:Integer;   { Index de l'element correspondant (debut/fin de bloc) }
+  Disabled:Boolean;  { Element desactive par l'utilisateur }
+  Skip:Boolean;      { Desactive, directement ou par un controleur parent }
+  Depth:Byte;        { Controleur de boucle : niveau d'imbrication }
  End;
 
  PGroup=^TGroup;
@@ -233,6 +273,7 @@ Type
   TimerDelay,TimerRange:LongInt;
   Throughput:Real;     { Echantillons/minute pour le groupe, 0 = illimite }
   FirstStep,LastStep:Integer;
+  Disabled:Boolean;
   Headers:PItem;
   Asserts:PItem;
    { Execution }
@@ -248,6 +289,7 @@ Type
   Names:String;
   Delim:Char;
   Recycle,StopThread:Boolean;
+  Disabled:Boolean;
   Group:Integer;       { 0 = tous les groupes }
   F:Text;
   IsOpen,AtEnd:Boolean;
@@ -365,6 +407,8 @@ Type
   WasStarted:Boolean;
   RelWake,RelStop:Real;
   WReq:Pointer;      { Requete WinInet en cours (Windows, HTTPS) }
+  LoopCnt:Array[0..7] of LongInt;  { Compteurs des controleurs de boucle }
+  LastOk,Back:Boolean;
  End;
 
 {$IFDEF PMNET}
@@ -376,29 +420,6 @@ Type
  End;
  TWinRect=Record
   Left,Top,Right,Bottom:LongInt;
- End;
- TWndClassA=Record
-  Style:LongWord;
-  WndProc:Pointer;
-  ClsExtra,WndExtra:LongInt;
-  Instance,Icon,Cursor,Background:TWinHandle;
-  MenuName,ClassName:PChar;
- End;
- TWinMsg=Record
-  Wnd:TWinHandle;
-  Message:LongWord;
-  WParam:PtrUInt;
-  LParam:PtrInt;
-  Time:LongWord;
-  Pt:TWinPoint;
-  Priv:LongWord;
- End;
- TPaintStruct=Record
-  DC:TWinHandle;
-  Erase:LongBool;
-  Paint:TWinRect;
-  Restore,IncUpdate:LongBool;
-  Reserved:Array[0..31] of Byte;
  End;
  TWinFdSet=Record
   Count:LongWord;
@@ -450,7 +471,6 @@ Const
  Dll_ws2_32='ws2_32.dll';
  Dll_wininet='wininet.dll';
  Dll_user32='user32.dll';
- Dll_gdi32='gdi32.dll';
  Dll_shell32='shell32.dll';
 
  INTERNET_OPEN_TYPE_PRECONFIG=0;
@@ -476,21 +496,6 @@ Const
  HTTP_QUERY_RAW_HEADERS_CRLF=22;
  HTTP_QUERY_FLAG_NUMBER=$20000000;
 
- WM_DESTROY=$0002;
- WM_SIZE=$0005;
- WM_PAINT=$000F;
- WM_CLOSE=$0010;
- WM_ERASEBKGND=$0014;
- WM_KEYDOWN=$0100;
- WS_OVERLAPPEDWINDOW=$00CF0000;
- WS_VISIBLE=$10000000;
- CS_HREDRAW=$0002;
- CS_VREDRAW=$0001;
- SRCCOPY=$00CC0020;
- PS_SOLID=0;
- PS_DOT=2;
- DEFAULT_GUI_FONT=17;
- BKMODE_TRANSPARENT=1;
  SW_SHOWNORMAL=1;
 
  { kernel32 }
@@ -563,70 +568,10 @@ Function WinInternetSetOptionA(H:TWinHandle;Option:LongWord;Buf:Pointer;
          Len:LongWord):LongBool;stdcall;external Dll_wininet name 'InternetSetOptionA';
 
  { user32 }
-Function WinRegisterClassA(Var WC:TWndClassA):Word;stdcall;
-         external Dll_user32 name 'RegisterClassA';
-Function WinCreateWindowExA(ExStyle:LongWord;ClassName,Title:PChar;Style:LongWord;
-         X,Y,W,H:LongInt;Parent,Menu,Inst:TWinHandle;Param:Pointer):TWinHandle;stdcall;
-         external Dll_user32 name 'CreateWindowExA';
-Function WinDefWindowProcA(Wnd:TWinHandle;Msg:LongWord;WP:PtrUInt;LP:PtrInt):PtrInt;stdcall;
-         external Dll_user32 name 'DefWindowProcA';
-Function WinGetMessageA(Var M:TWinMsg;Wnd:TWinHandle;MinF,MaxF:LongWord):LongInt;stdcall;
-         external Dll_user32 name 'GetMessageA';
-Function WinTranslateMessage(Var M:TWinMsg):LongBool;stdcall;
-         external Dll_user32 name 'TranslateMessage';
-Function WinDispatchMessageA(Var M:TWinMsg):PtrInt;stdcall;
-         external Dll_user32 name 'DispatchMessageA';
-Procedure WinPostQuitMessage(Code:LongInt);stdcall;external Dll_user32 name 'PostQuitMessage';
 Function WinShowWindow(Wnd:TWinHandle;Cmd:LongInt):LongBool;stdcall;
          external Dll_user32 name 'ShowWindow';
-Function WinUpdateWindow(Wnd:TWinHandle):LongBool;stdcall;
-         external Dll_user32 name 'UpdateWindow';
-Function WinBeginPaint(Wnd:TWinHandle;Var PS:TPaintStruct):TWinHandle;stdcall;
-         external Dll_user32 name 'BeginPaint';
-Function WinEndPaint(Wnd:TWinHandle;Var PS:TPaintStruct):LongBool;stdcall;
-         external Dll_user32 name 'EndPaint';
-Function WinGetClientRect(Wnd:TWinHandle;Var R:TWinRect):LongBool;stdcall;
-         external Dll_user32 name 'GetClientRect';
 Function WinInvalidateRect(Wnd:TWinHandle;R:Pointer;Erase:LongBool):LongBool;stdcall;
          external Dll_user32 name 'InvalidateRect';
-Function WinLoadCursorA(Inst:TWinHandle;Name:PChar):TWinHandle;stdcall;
-         external Dll_user32 name 'LoadCursorA';
-Function WinDestroyWindow(Wnd:TWinHandle):LongBool;stdcall;
-         external Dll_user32 name 'DestroyWindow';
-Function WinFillRect(DC:TWinHandle;Var R:TWinRect;Brush:TWinHandle):LongInt;stdcall;
-         external Dll_user32 name 'FillRect';
-
- { gdi32 }
-Function WinCreatePen(Style,Width:LongInt;Color:LongWord):TWinHandle;stdcall;
-         external Dll_gdi32 name 'CreatePen';
-Function WinCreateSolidBrush(Color:LongWord):TWinHandle;stdcall;
-         external Dll_gdi32 name 'CreateSolidBrush';
-Function WinSelectObject(DC,Obj:TWinHandle):TWinHandle;stdcall;
-         external Dll_gdi32 name 'SelectObject';
-Function WinDeleteObject(Obj:TWinHandle):LongBool;stdcall;
-         external Dll_gdi32 name 'DeleteObject';
-Function WinMoveToEx(DC:TWinHandle;X,Y:LongInt;Old:Pointer):LongBool;stdcall;
-         external Dll_gdi32 name 'MoveToEx';
-Function WinLineTo(DC:TWinHandle;X,Y:LongInt):LongBool;stdcall;
-         external Dll_gdi32 name 'LineTo';
-Function WinTextOutA(DC:TWinHandle;X,Y:LongInt;S:PChar;Len:LongInt):LongBool;stdcall;
-         external Dll_gdi32 name 'TextOutA';
-Function WinSetBkMode(DC:TWinHandle;Mode:LongInt):LongInt;stdcall;
-         external Dll_gdi32 name 'SetBkMode';
-Function WinSetTextColor(DC:TWinHandle;Color:LongWord):LongWord;stdcall;
-         external Dll_gdi32 name 'SetTextColor';
-Function WinGetStockObject(I:LongInt):TWinHandle;stdcall;
-         external Dll_gdi32 name 'GetStockObject';
-Function WinGetTextExtentPoint32A(DC:TWinHandle;S:PChar;Len:LongInt;
-         Var Size:TWinPoint):LongBool;stdcall;
-         external Dll_gdi32 name 'GetTextExtentPoint32A';
-Function WinCreateCompatibleDC(DC:TWinHandle):TWinHandle;stdcall;
-         external Dll_gdi32 name 'CreateCompatibleDC';
-Function WinCreateCompatibleBitmap(DC:TWinHandle;W,H:LongInt):TWinHandle;stdcall;
-         external Dll_gdi32 name 'CreateCompatibleBitmap';
-Function WinBitBlt(Dst:TWinHandle;X,Y,W,H:LongInt;Src:TWinHandle;SX,SY:LongInt;
-         Rop:LongWord):LongBool;stdcall;external Dll_gdi32 name 'BitBlt';
-Function WinDeleteDC(DC:TWinHandle):LongBool;stdcall;external Dll_gdi32 name 'DeleteDC';
 
  { shell32 }
 Function WinShellExecuteA(Wnd:TWinHandle;Op,FileName,Params,Dir:PChar;
@@ -740,6 +685,8 @@ Var
  GroupCount:Integer;
  CsvList:PCsv;
  GlobalHeaders:PItem;
+ Listeners:PItem;     { Recepteurs : rapports, arbre de resultats, ecriture }
+ LastItem:PItem;      { Dernier element cree par AddItem }
  ProxyHost:String;
  ProxyPort:Word;
  UseCookies,UseKeepAlive,SerialGroups:Boolean;
@@ -750,7 +697,10 @@ Var
  VarCount:Integer;
  VarNames:Array[1..MaxVars] of String[32];
  VarDefs:Array[1..MaxVars] of PStr;
+ VarUser:Array[1..MaxVars] of Boolean;  { Variable definie dans le plan }
  PlanLoaded:Boolean;
+ IgnoreTimers:Boolean;  { Execution sans pauses (minuteries ignorees) }
+ ForceBody:Boolean;     { Conserver le corps des reponses (arbre de resultats) }
   { Surcharges de la ligne de commande }
  OvThreads,OvLoops,OvRampUp,OvDuration:LongInt;
   { Execution }
@@ -791,6 +741,10 @@ Var
  Verbose,Quiet,NoChart,ShowGraph,OpenReport:Boolean;
  MaxErrPct,MaxAvgMs:Real;
  RecvTmp:PByteArr;
+ {$IFDEF PMGUI}
+ GuiCapture:Boolean;   { Conserver le detail des echantillons (arbre de resultats) }
+ GuiActive:Boolean;    { L'interface graphique est en cours d'execution }
+ {$ENDIF}
   { Graphiques }
  GrBackend:Byte;
  GrCW,GrCH:LongInt;
@@ -815,8 +769,6 @@ Var
  {$IFDEF WINDOWS}
   QpcFreq:Int64;
   WinInet:TWinHandle;
-  GdiDC:TWinHandle;
-  GraphWnd:TWinHandle;
  {$ENDIF}
  {$IFDEF UNIX}
   PollArr:^TPollArr;
@@ -836,9 +788,6 @@ Var
   {$IFNDEF UNIX}
    LastRawMs,DayOffsetMs:Real;
   {$ENDIF}
- {$ENDIF}
- {$IFDEF PMVGA}
-  FontSeg,FontOfs:Word;
  {$ENDIF}
 
 { ====================================================================
@@ -1182,7 +1131,9 @@ Begin
  P^.C:=NewPStr(C);
  P^.D:=NewPStr(D);
  P^.N:=N;
+ P^.Off:=False;
  P^.Next:=NIL;
+ LastItem:=P;
  If List=NIL Then List:=P
   Else
  Begin
@@ -1466,6 +1417,9 @@ End;
  { Verification de la touche Echap sous DOS (arret du test) }
 Procedure PollKeyboard;
 Begin
+ {$IFDEF PMGUI}
+  If GuiActive Then Exit;
+ {$ENDIF}
  {$IFDEF MSDOS}
   If DosKeyPressed Then If Lo(DosReadKey)=27 Then Inc(StopSignal);
  {$ENDIF}
@@ -1562,6 +1516,7 @@ Begin
   Inc(VarCount);
   VarNames[VarCount]:=Trim(N);
   VarDefs[VarCount]:=NIL;
+  VarUser[VarCount]:=False;
   I:=VarCount;
  End;
  VarAdd:=I;
@@ -1572,7 +1527,10 @@ Var
  I:Integer;
 Begin
  I:=VarAdd(N);
- If I>0 Then SetPStr(VarDefs[I],Value);
+ If I>0 Then Begin
+  SetPStr(VarDefs[I],Value);
+  VarUser[I]:=True;
+ End;
 End;
 
 Function GetVar(V:PVU;Idx:Integer):String;
@@ -2271,6 +2229,7 @@ Begin
   Dispose(C);
  End;
  FreeItems(GlobalHeaders);
+ FreeItems(Listeners);
  For I:=1 to VarCount do FreePStr(VarDefs[I]);
  VarCount:=0;
  PlanLoaded:=False;
@@ -2335,6 +2294,15 @@ Begin
   skTxBegin:S^.Name:='Transaction';
   skTxEnd:S^.Name:='Fin de transaction';
   skDns:S^.Name:='Resolution DNS';
+  skOnce:S^.Name:='Controleur Une seule fois';
+  skIf:S^.Name:='Controleur Si';
+  skLoop:Begin
+   S^.Name:='Controleur de boucle';
+   S^.Size:=1;
+  End;
+  skWhile:S^.Name:='Controleur Tant que';
+  skSimple:S^.Name:='Controleur simple';
+  skCtlEnd:S^.Name:='Fin de controleur';
  End;
  Inc(StepCount);
  Steps[StepCount]:=S;
@@ -2353,8 +2321,169 @@ Begin
   skTxBegin:StepKindName:='TRANSACTION';
   skTxEnd:StepKindName:='ENDTRANSACTION';
   skDns:StepKindName:='DNS';
+  skOnce:StepKindName:='ONCE';
+  skIf:StepKindName:='IF';
+  skLoop:StepKindName:='LOOP';
+  skWhile:StepKindName:='WHILE';
+  skSimple:StepKindName:='SIMPLE';
+  skCtlEnd:StepKindName:='END';
   Else StepKindName:='?';
  End;
+End;
+
+ { Debut d'un bloc (transaction ou controleur logique) }
+Function IsBlockBegin(K:TStepKind):Boolean;
+Begin
+ IsBlockBegin:=K in[skTxBegin,skOnce,skIf,skLoop,skWhile,skSimple];
+End;
+
+Function IsBlockEnd(K:TStepKind):Boolean;
+Begin
+ IsBlockEnd:=K in[skTxEnd,skCtlEnd];
+End;
+
+ { Est-ce un echantillonneur (produit un resultat) ? }
+Function IsSampler(K:TStepKind):Boolean;
+Begin
+ IsSampler:=K in[skHttp,skTcp,skFile,skExec,skDns,skPause];
+End;
+
+ { Nom de section PMT de fin de bloc selon le debut correspondant }
+Function EndSectionName(K:TStepKind):String;
+Begin
+ Case K of
+  skTxBegin:EndSectionName:='ENDTRANSACTION';
+  skOnce:EndSectionName:='ENDONCE';
+  skIf:EndSectionName:='ENDIF';
+  skLoop:EndSectionName:='ENDLOOP';
+  skWhile:EndSectionName:='ENDWHILE';
+  Else EndSectionName:='ENDSIMPLE';
+ End;
+End;
+
+Function ListenerTypeName(K:Byte):String;
+Begin
+ Case K of
+  lkAggregate:ListenerTypeName:='AGGREGATE';
+  lkTree:ListenerTypeName:='TREE';
+  lkGraph:ListenerTypeName:='GRAPH';
+  lkWriter:ListenerTypeName:='WRITER';
+  lkHtml:ListenerTypeName:='HTML';
+  Else ListenerTypeName:='SUMMARY';
+ End;
+End;
+
+Function ParseListenerType(Const V:String):Byte;
+Var
+ A:String;
+Begin
+ A:=UpStr(V);
+ If(A='AGGREGATE')or(A='AGREGE')Then ParseListenerType:=lkAggregate Else
+ If(A='TREE')or(A='ARBRE')or(A='RESULTSTREE')Then ParseListenerType:=lkTree Else
+ If(A='GRAPH')or(A='GRAPHIQUE')Then ParseListenerType:=lkGraph Else
+ If(A='WRITER')or(A='FILE')or(A='JTL')Then ParseListenerType:=lkWriter Else
+ If(A='HTML')or(A='DASHBOARD')Then ParseListenerType:=lkHtml
+                               Else ParseListenerType:=lkSummary;
+End;
+
+Function ListenerKindDesc(K:Byte):String;
+Begin
+ Case K of
+  lkAggregate:ListenerKindDesc:='Rapport agrege';
+  lkTree:ListenerKindDesc:='Arbre de resultats';
+  lkGraph:ListenerKindDesc:='Graphique de resultats';
+  lkWriter:ListenerKindDesc:='Ecriture des resultats (JTL)';
+  lkHtml:ListenerKindDesc:='Tableau de bord HTML';
+  Else ListenerKindDesc:='Rapport de synthese';
+ End;
+End;
+
+ { Fichier du premier recepteur actif d'un type donne }
+Function ListenerFile(K:Byte):String;
+Var
+ P:PItem;
+Begin
+ ListenerFile:='';
+ P:=Listeners;
+ While P<>NIL do Begin
+  If(P^.Kind=K)and Not P^.Off and(PS(P^.B)<>'')Then Begin
+   ListenerFile:=PS(P^.B);
+   Exit;
+  End;
+  P:=P^.Next;
+ End;
+End;
+
+Function HasListener(K:Byte):Boolean;
+Var
+ P:PItem;
+Begin
+ HasListener:=False;
+ P:=Listeners;
+ While P<>NIL do Begin
+  If(P^.Kind=K)and Not P^.Off Then HasListener:=True;
+  P:=P^.Next;
+ End;
+End;
+
+ { Associe les debuts et fins de blocs d'un groupe (TxMatch), calcule les
+   elements a ignorer (desactives ou dans un controleur desactive) et le
+   niveau d'imbrication des boucles. Retourne le nombre d'erreurs. }
+Function MatchBlocks(G:Integer;Verbose_:Boolean):Integer;
+Var
+ I,Depth,Err,LoopD,OffD:Integer;
+ Stack:Array[1..32] of Integer;
+ S,B:PStep;
+Begin
+ FillChar(Stack,SizeOf(Stack),0);
+ Err:=0;
+ Depth:=0;
+ LoopD:=0;
+ OffD:=0;
+ For I:=Groups[G]^.FirstStep to Groups[G]^.LastStep do Begin
+  S:=Steps[I];
+  S^.Skip:=S^.Disabled or(OffD>0)or Groups[G]^.Disabled;
+  If IsBlockEnd(S^.Kind)Then Begin
+   If Depth=0 Then Begin
+    If Verbose_ Then WriteLn('Erreur : fin de bloc sans debut dans "',Groups[G]^.Name,'".');
+    Inc(Err);
+    S^.TxMatch:=0;
+   End
+    Else
+   Begin
+    B:=Steps[Stack[Depth]];
+    S^.TxMatch:=Stack[Depth];
+    B^.TxMatch:=I;
+    If B^.Kind=skTxBegin Then S^.Kind:=skTxEnd
+                         Else S^.Kind:=skCtlEnd;
+    S^.Name:=B^.Name;
+    S^.Skip:=B^.Skip;
+    If B^.Disabled and(OffD>0)Then Dec(OffD);
+    If B^.Kind=skLoop Then Dec(LoopD);
+    Dec(Depth);
+   End;
+  End
+   Else
+  If IsBlockBegin(S^.Kind)Then Begin
+   S^.TxMatch:=0;
+   If Depth<32 Then Begin
+    Inc(Depth);
+    Stack[Depth]:=I;
+   End;
+   If S^.Disabled Then Inc(OffD);
+   If S^.Kind=skLoop Then Begin
+    If LoopD<0 Then LoopD:=0;
+    If LoopD>7 Then S^.Depth:=7
+               Else S^.Depth:=LoopD;
+    Inc(LoopD);
+   End;
+  End;
+ End;
+ If Depth>0 Then Begin
+  If Verbose_ Then WriteLn('Erreur : bloc (transaction ou controleur) non termine dans "',Groups[G]^.Name,'".');
+  Inc(Err);
+ End;
+ MatchBlocks:=Err;
 End;
 
  { Conversion d'une expression reguliere simple de la forme
@@ -2550,6 +2679,13 @@ Begin
    If(Key='DURATION')or(Key='DELAY')or(Key='DUREE')Then S^.Size:=StrToLong(Value,0)
                                                    Else ApplyStepKey:=False;
   End;
+  skLoop:Begin
+   If(Key='COUNT')or(Key='LOOPS')or(Key='ITERATIONS')Then Begin
+    If(UpStr(Value)='INFINITE')or(UpStr(Value)='FOREVER')Then S^.Size:=-1
+                                                         Else S^.Size:=StrToLong(Value,1);
+   End
+    Else ApplyStepKey:=False;
+  End;
   Else ApplyStepKey:=False;
  End;
 End;
@@ -2597,10 +2733,19 @@ Begin
  If Key='TIMERRANGE'Then G^.TimerRange:=StrToLong(Value,0) Else
  If Key='THROUGHPUT'Then G^.Throughput:=StrToRealDef(Value,0) Else
  If Key='HEADER'Then AddItem(G^.Headers,ikHeader,Value,'','','',0) Else
- If(Key='ASSERT_CODE')Then AddItem(G^.Asserts,akCodeIs,Value,'','','',0) Else
- If(Key='ASSERT_CONTAINS')Then AddItem(G^.Asserts,akBodyContains,Value,'','','',0) Else
- If(Key='ASSERT_NOTCONTAINS')Then AddItem(G^.Asserts,akBodyNotContains,Value,'','','',0) Else
- If(Key='ASSERT_DURATION')Then AddItem(G^.Asserts,akMaxDuration,'','','','',StrToLong(Value,0))
+ If(Key='ASSERT_CODE')or(Key='ASSERT_RESPONSECODE')Then AddItem(G^.Asserts,akCodeIs,Value,'','','',0) Else
+ If Key='ASSERT_NOTCODE'Then AddItem(G^.Asserts,akCodeIsNot,Value,'','','',0) Else
+ If(Key='ASSERT_CONTAINS')or(Key='ASSERT_TEXT')Then AddItem(G^.Asserts,akBodyContains,Value,'','','',0) Else
+ If Key='ASSERT_NOTCONTAINS'Then AddItem(G^.Asserts,akBodyNotContains,Value,'','','',0) Else
+ If Key='ASSERT_EQUALS'Then AddItem(G^.Asserts,akBodyEquals,Value,'','','',0) Else
+ If Key='ASSERT_NOTEQUALS'Then AddItem(G^.Asserts,akBodyNotEquals,Value,'','','',0) Else
+ If Key='ASSERT_HEADER'Then AddItem(G^.Asserts,akHeaderContains,Value,'','','',0) Else
+ If Key='ASSERT_NOTHEADER'Then AddItem(G^.Asserts,akHeaderNotContains,Value,'','','',0) Else
+ If(Key='ASSERT_DURATION')or(Key='ASSERT_MAXTIME')Then
+  AddItem(G^.Asserts,akMaxDuration,'','','','',StrToLong(Value,0)) Else
+ If(Key='ASSERT_SIZE')or(Key='ASSERT_MINSIZE')Then
+  AddItem(G^.Asserts,akMinSize,'','','','',StrToLong(Value,0)) Else
+ If Key='ASSERT_MAXSIZE'Then AddItem(G^.Asserts,akMaxSize,'','','','',StrToLong(Value,0))
   Else ApplyGroupKey:=False;
 End;
 
@@ -2694,7 +2839,8 @@ Var
  LineNo,P,Warn:LongInt;
  CurStep:PStep;
  CurCsv:PCsv;
- Ok:Boolean;
+ CurLst:PItem;
+ Ok,Off,KeyOff:Boolean;
 Begin
  LoadPlanPMT:=False;
  Assign(F,FileName);
@@ -2719,10 +2865,15 @@ Begin
    Sec:=UpStr(Trim(Copy(Line,2,P-2)));
    CurStep:=NIL;
    CurCsv:=NIL;
+   CurLst:=NIL;
+    { [-SECTION] : element desactive }
+   Off:=(Sec<>'')and(Sec[1]='-');
+   If Off Then Sec:=Trim(Copy(Sec,2,255));
    If(Sec='PLAN')or(Sec='TESTPLAN')Then Sec:='PLAN' Else
    If(Sec='VARIABLES')or(Sec='VARS')Then Sec:='VARS' Else
    If(Sec='THREADGROUP')or(Sec='GROUP')or(Sec='GROUPE')Then Begin
     If NewGroup('Groupe d''unites '+IStr(GroupCount+1))=0 Then Break;
+    Groups[GroupCount]^.Disabled:=Off;
     Sec:='GROUP';
    End
     Else
@@ -2733,12 +2884,25 @@ Begin
    If Sec='DNS'Then CurStep:=NewStep(skDns) Else
    If Sec='PAUSE'Then CurStep:=NewStep(skPause) Else
    If Sec='TRANSACTION'Then CurStep:=NewStep(skTxBegin) Else
-   If(Sec='ENDTRANSACTION')or(Sec='END')or(Sec='/TRANSACTION')Then CurStep:=NewStep(skTxEnd) Else
-   If(Sec='CSV')or(Sec='CSVDATASET')Then CurCsv:=NewCsv
+   If(Sec='ONCE')or(Sec='ONCEONLY')Then CurStep:=NewStep(skOnce) Else
+   If(Sec='IF')or(Sec='SI')Then CurStep:=NewStep(skIf) Else
+   If(Sec='LOOP')or(Sec='BOUCLE')Then CurStep:=NewStep(skLoop) Else
+   If(Sec='WHILE')or(Sec='TANTQUE')Then CurStep:=NewStep(skWhile) Else
+   If(Sec='SIMPLE')or(Sec='CONTROLLER')Then CurStep:=NewStep(skSimple) Else
+   If(Sec='ENDTRANSACTION')or(Sec='/TRANSACTION')Then CurStep:=NewStep(skTxEnd) Else
+   If(Sec='END')or(Sec='ENDONCE')or(Sec='ENDIF')or(Sec='ENDLOOP')or(Sec='ENDWHILE')or
+     (Sec='ENDSIMPLE')or(Sec='ENDCONTROLLER')Then CurStep:=NewStep(skCtlEnd) Else
+   If(Sec='CSV')or(Sec='CSVDATASET')Then CurCsv:=NewCsv Else
+   If(Sec='LISTENER')or(Sec='RECEPTEUR')Then CurLst:=AddItem(Listeners,lkSummary,'Rapport de synthese','','','',0)
     Else
    Begin
     WriteLn(FileName,'(',LineNo,') : section inconnue [',Sec,']');
     Inc(Warn);
+   End;
+   If Off Then Begin
+    If CurStep<>NIL Then CurStep^.Disabled:=True;
+    If CurCsv<>NIL Then CurCsv^.Disabled:=True;
+    If CurLst<>NIL Then CurLst^.Off:=True;
    End;
    Continue;
   End;
@@ -2753,12 +2917,38 @@ Begin
   If(Length(Value)>=2)and(Value[1]='"')and(Value[Length(Value)]='"')Then
    Value:=Copy(Value,2,Length(Value)-2);
   Ok:=True;
+   { -CLE=valeur : element (en-tete, assertion, minuterie...) desactive }
+  KeyOff:=(Key<>'')and(Key[1]='-');
+  If KeyOff Then Key:=Copy(Key,2,255);
+  LastItem:=NIL;
+   { Cle desactivee du plan (valeurs par defaut, variables...) : ignoree }
+  If KeyOff and(Sec='PLAN')and(Key<>'HEADER')Then Begin
+   If Key='COOKIES'Then UseCookies:=False;
+   Continue;
+  End;
   If Sec='VARS'Then SetGlobalVar(Key,Value) Else
   If Sec='PLAN'Then Ok:=ApplyPlanKey(Key,Value) Else
   If Sec='GROUP'Then Ok:=ApplyGroupKey(Groups[GroupCount],Key,Value) Else
   If CurCsv<>NIL Then Ok:=ApplyCsvKey(CurCsv,Key,Value) Else
+  If CurLst<>NIL Then Begin
+   If(Key='NAME')or(Key='NOM')Then SetPStr(CurLst^.A,Value) Else
+   If Key='TYPE'Then CurLst^.Kind:=ParseListenerType(Value) Else
+   If(Key='FILE')or(Key='FICHIER')Then SetPStr(CurLst^.B,Value)
+                                  Else Ok:=False;
+  End
+   Else
   If CurStep<>NIL Then Ok:=ApplyStepKey(CurStep,Key,Value)
                   Else Ok:=False;
+  If Ok and KeyOff Then Begin
+   If LastItem<>NIL Then LastItem^.Off:=True Else
+   If Key='TIMER'Then Begin
+    If Sec='GROUP'Then Groups[GroupCount]^.TimerKind:=Groups[GroupCount]^.TimerKind or tkOff Else
+    If CurStep<>NIL Then CurStep^.TimerKind:=CurStep^.TimerKind or tkOff;
+   End
+    Else
+   If(Key='THROUGHPUT')and(Sec='GROUP')Then
+    Groups[GroupCount]^.Throughput:=-Abs(Groups[GroupCount]^.Throughput);
+  End;
   If Not Ok Then Begin
    WriteLn(FileName,'(',LineNo,') : cle inconnue ',Key);
    Inc(Warn);
@@ -2778,8 +2968,8 @@ Function HasBodyAssert(L:PItem):Boolean;
 Begin
  HasBodyAssert:=False;
  While L<>NIL do Begin
-  If L^.Kind in[akBodyContains,akBodyNotContains,akBodyEquals,akBodyNotEquals,
-                xkBoundary,xkJson]Then Begin
+  If(L^.Kind in[akBodyContains,akBodyNotContains,akBodyEquals,akBodyNotEquals,
+                xkBoundary,xkJson])and Not L^.Off Then Begin
    HasBodyAssert:=True;
    Exit;
   End;
@@ -2812,8 +3002,7 @@ End;
    Retourne le nombre d'erreurs. }
 Function ValidatePlan:Integer;
 Var
- G,I,Err,Depth:Integer;
- Stack:Array[1..16] of Integer;
+ G,I,Err,Active,Samplers:Integer;
  S:PStep;
 Begin
  Err:=0;
@@ -2822,47 +3011,30 @@ Begin
   ValidatePlan:=1;
   Exit;
  End;
+ Active:=0;
  For G:=1 to GroupCount do With Groups[G]^ do Begin
   If Threads<1 Then Threads:=1;
   If Threads>MaxVU Then Begin
    WriteLn('Groupe "',Name,'" : nombre d''unites limite a ',MaxVU);
    Threads:=MaxVU;
   End;
-  If FirstStep>LastStep Then Begin
-   WriteLn('Erreur : le groupe "',Name,'" ne contient aucun echantillonneur.');
-   Inc(Err);
-  End;
+  Inc(Err,MatchBlocks(G,True));
+  If Disabled Then Continue;
+  Inc(Active);
   If(Loops<0)and(Duration<=0)Then
-   WriteLn('Avertissement : le groupe "',Name,'" boucle indefiniment (Ctrl+C pour arreter).');
-  Depth:=0;
+   WriteLn('Avertissement : le groupe "',Name,'" boucle indefiniment (arret manuel requis).');
+  Samplers:=0;
   For I:=FirstStep to LastStep do Begin
    S:=Steps[I];
-   If S^.Kind=skTxBegin Then Begin
-    If Depth<16 Then Begin
-     Inc(Depth);
-     Stack[Depth]:=I;
-    End;
-   End
-    Else
-   If S^.Kind=skTxEnd Then Begin
-    If Depth=0 Then Begin
-     WriteLn('Erreur : fin de transaction sans debut dans "',Name,'".');
-     Inc(Err);
-    End
-     Else
-    Begin
-     S^.TxMatch:=Stack[Depth];
-     Steps[Stack[Depth]]^.TxMatch:=I;
-     S^.Name:=Steps[Stack[Depth]]^.Name;
-     Dec(Depth);
-    End;
-   End;
+   If S^.Kind=skOnce Then S^.Once:=True;
+   If S^.Skip Then Continue;
+   If S^.Kind in[skHttp,skTcp,skFile,skExec,skDns,skPause]Then Inc(Samplers);
    If(S^.Kind in[skHttp,skTcp,skFile,skExec,skDns])and(PS(S^.Url)='')Then Begin
     WriteLn('Erreur : l''element "',S^.Name,'" (',StepKindName(S^.Kind),') n''a pas de cible.');
     Inc(Err);
    End;
    S^.NeedBody:=HasBodyAssert(S^.Asserts)or HasBodyAssert(S^.Extracts)or
-                HasBodyAssert(Groups[G]^.Asserts)or(S^.Kind=skTcp);
+                HasBodyAssert(Groups[G]^.Asserts)or(S^.Kind=skTcp)or ForceBody;
    If(S^.Kind=skHttp)and(PS(S^.BodyFile)<>'')and(S^.BodyData=NIL)Then Begin
     If Not LoadBodyFile(S)Then Begin
      WriteLn('Erreur : impossible de lire le fichier de corps ',PS(S^.BodyFile));
@@ -2870,10 +3042,14 @@ Begin
     End;
    End;
   End;
-  If Depth>0 Then Begin
-   WriteLn('Erreur : transaction non terminee dans "',Name,'".');
+  If Samplers=0 Then Begin
+   WriteLn('Erreur : le groupe "',Name,'" ne contient aucun echantillonneur actif.');
    Inc(Err);
   End;
+ End;
+ If Active=0 Then Begin
+  WriteLn('Erreur : tous les groupes d''unites sont desactives.');
+  Inc(Err);
  End;
  ValidatePlan:=Err;
 End;
@@ -2883,13 +3059,17 @@ End;
   ==================================================================== }
 
 Function TimerDesc(K:Byte;D,R:LongInt):String;
+Var
+ T:String;
 Begin
- Case K of
-  tkConstant:TimerDesc:='constante '+IStr(D)+' ms';
-  tkUniform:TimerDesc:='aleatoire uniforme '+IStr(D)+' ms + 0..'+IStr(R)+' ms';
-  tkGaussian:TimerDesc:='gaussienne '+IStr(D)+' ms, ecart '+IStr(R)+' ms';
-  Else TimerDesc:='aucune';
+ Case K and $7F of
+  tkConstant:T:='constante '+IStr(D)+' ms';
+  tkUniform:T:='aleatoire uniforme '+IStr(D)+' ms + 0..'+IStr(R)+' ms';
+  tkGaussian:T:='gaussienne '+IStr(D)+' ms, ecart '+IStr(R)+' ms';
+  Else T:='aucune';
  End;
+ If(K and tkOff)<>0 Then T:=T+' (desactivee)';
+ TimerDesc:=T;
 End;
 
 Function AssertDesc(P:PItem):String;
@@ -2919,7 +3099,7 @@ Var
  S:PStep;
  P:PItem;
  C:PCsv;
- Pad:String;
+ Pad,Pfx:String;
 Begin
  WriteLn('Plan de test : ',PlanName);
  If PlanComment<>''Then WriteLn('  ',PlanComment);
@@ -2928,7 +3108,7 @@ Begin
  If ProxyHost<>''Then WriteLn('  Mandataire : ',ProxyHost,':',ProxyPort);
  WriteLn('  Temoins : ',BoolStr(UseCookies),'  Keep-alive : ',BoolStr(UseKeepAlive),
          '  Delai : ',DefTimeout,' ms  Groupes consecutifs : ',BoolStr(SerialGroups));
- For I:=1 to VarCount do WriteLn('  Variable ${',VarNames[I],'} = ',PS(VarDefs[I]));
+ For I:=1 to VarCount do If VarUser[I]Then WriteLn('  Variable ${',VarNames[I],'} = ',PS(VarDefs[I]));
  P:=GlobalHeaders;
  While P<>NIL do Begin
   WriteLn('  En-tete : ',PS(P^.A));
@@ -2941,6 +3121,7 @@ Begin
              Else Write(Loops,' iteration(s)');
   If Duration>0 Then Write(', duree ',Duration,' s');
   If Delay>0 Then Write(', delai ',Delay,' s');
+  If Disabled Then Write(' (desactive)');
   WriteLn;
   If TimerKind<>tkNone Then WriteLn('    Minuterie : ',TimerDesc(TimerKind,TimerDelay,TimerRange));
   If Throughput>0 Then WriteLn('    Debit constant : ',RStr(Throughput,1),' echantillons/minute');
@@ -2966,23 +3147,35 @@ Begin
    C:=C^.Next;
   End;
   Indent:=4;
+  MatchBlocks(G,False);
   For I:=FirstStep to LastStep do Begin
    S:=Steps[I];
-   If S^.Kind=skTxEnd Then Dec(Indent,2);
-   Pad:=PadR('',Indent);
-   Case S^.Kind of
-    skHttp:WriteLn(Pad,'[HTTP] ',S^.Name,' : ',S^.Method,' ',PS(S^.Url));
-    skTcp:WriteLn(Pad,'[TCP] ',S^.Name,' : ',PS(S^.Url));
-    skFile:WriteLn(Pad,'[FILE] ',S^.Name,' : ',PS(S^.Expect),' ',PS(S^.Url));
-    skExec:WriteLn(Pad,'[EXEC] ',S^.Name,' : ',PS(S^.Url),' ',PS(S^.Params));
-    skDns:WriteLn(Pad,'[DNS] ',S^.Name,' : ',PS(S^.Url));
-    skPause:WriteLn(Pad,'[PAUSE] ',S^.Size,' ms');
-    skTxBegin:WriteLn(Pad,'[TRANSACTION] ',S^.Name);
-    skTxEnd:WriteLn(Pad,'[FIN TRANSACTION] ',S^.Name);
+   If IsBlockEnd(S^.Kind)Then Begin
+    Dec(Indent,2);
+    If Indent<4 Then Indent:=4;
    End;
-   If S^.Kind=skTxBegin Then Inc(Indent,2);
-   If S^.Once Then WriteLn(Pad,'    (une seule fois par unite)');
-   If PS(S^.Cond)<>''Then WriteLn(Pad,'    Condition : ',PS(S^.Cond));
+   Pad:=PadR('',Indent);
+   Pfx:=Pad;
+   If S^.Disabled Then Pfx:=Pad+'(desactive) ';
+   Case S^.Kind of
+    skHttp:WriteLn(Pfx,'[HTTP] ',S^.Name,' : ',S^.Method,' ',PS(S^.Url));
+    skTcp:WriteLn(Pfx,'[TCP] ',S^.Name,' : ',PS(S^.Url));
+    skFile:WriteLn(Pfx,'[FILE] ',S^.Name,' : ',PS(S^.Expect),' ',PS(S^.Url));
+    skExec:WriteLn(Pfx,'[EXEC] ',S^.Name,' : ',PS(S^.Url),' ',PS(S^.Params));
+    skDns:WriteLn(Pfx,'[DNS] ',S^.Name,' : ',PS(S^.Url));
+    skPause:WriteLn(Pfx,'[PAUSE] ',S^.Size,' ms');
+    skTxBegin:WriteLn(Pfx,'[TRANSACTION] ',S^.Name);
+    skTxEnd,skCtlEnd:WriteLn(Pfx,'[FIN] ',S^.Name);
+    skOnce:WriteLn(Pfx,'[UNE SEULE FOIS] ',S^.Name);
+    skIf:WriteLn(Pfx,'[SI] ',S^.Name,' : ',PS(S^.Cond));
+    skLoop:If S^.Size<0 Then WriteLn(Pfx,'[BOUCLE] ',S^.Name,' : infinie')
+                        Else WriteLn(Pfx,'[BOUCLE] ',S^.Name,' : ',S^.Size,' fois');
+    skWhile:WriteLn(Pfx,'[TANT QUE] ',S^.Name,' : ',PS(S^.Cond));
+    skSimple:WriteLn(Pfx,'[CONTROLEUR] ',S^.Name);
+   End;
+   If IsBlockBegin(S^.Kind)Then Inc(Indent,2);
+   If S^.Once and(S^.Kind<>skOnce)Then WriteLn(Pad,'    (une seule fois par unite)');
+   If(PS(S^.Cond)<>'')and Not(S^.Kind in[skIf,skWhile])Then WriteLn(Pad,'    Condition : ',PS(S^.Cond));
    If S^.TimerKind<>tkNone Then
     WriteLn(Pad,'    Minuterie : ',TimerDesc(S^.TimerKind,S^.TimerDelay,S^.TimerRange));
    P:=S^.Headers;
@@ -3011,6 +3204,15 @@ Begin
    If S^.Think>0 Then WriteLn(Pad,'    Reflexion apres : ',S^.Think,' ms');
   End;
  End;
+ P:=Listeners;
+ If P<>NIL Then WriteLn;
+ While P<>NIL do Begin
+  Write('  Recepteur : ',ListenerKindDesc(P^.Kind),' "',PS(P^.A),'"');
+  If PS(P^.B)<>''Then Write(' -> ',PS(P^.B));
+  If P^.Off Then Write(' (desactive)');
+  WriteLn;
+  P:=P^.Next;
+ End;
 End;
 
 { ====================================================================
@@ -3020,6 +3222,7 @@ End;
 Procedure WriteItemsPMT(Var F:Text;P:PItem);
 Begin
  While P<>NIL do Begin
+  If P^.Off Then Write(F,'-');
   Case P^.Kind of
    ikHeader:WriteLn(F,'HEADER=',PS(P^.A));
    ikParam:WriteLn(F,'PARAM=',PS(P^.A),'=',PS(P^.B));
@@ -3044,7 +3247,7 @@ End;
 
 Function TimerKindName(K:Byte):String;
 Begin
- Case K of
+ Case K and $7F of
   tkConstant:TimerKindName:='CONSTANT';
   tkUniform:TimerKindName:='UNIFORM';
   tkGaussian:TimerKindName:='GAUSSIAN';
@@ -3058,6 +3261,7 @@ Var
  G,I:Integer;
  S:PStep;
  C:PCsv;
+ P:PItem;
 
  Procedure WriteCsv(Grp:Integer);
  Begin
@@ -3065,7 +3269,8 @@ Var
   While C<>NIL do Begin
    If C^.Group=Grp Then Begin
     WriteLn(F);
-    WriteLn(F,'[CSV]');
+    If C^.Disabled Then WriteLn(F,'[-CSV]')
+                   Else WriteLn(F,'[CSV]');
     WriteLn(F,'FILE=',C^.FileName);
     WriteLn(F,'VARS=',C^.Names);
     If C^.Delim=#9 Then WriteLn(F,'DELIMITER=\t')
@@ -3099,12 +3304,14 @@ Begin
  WriteLn(F,'SERIAL=',BoolStr(SerialGroups));
  WriteLn(F,'APDEX_T=',ApdexT);
  WriteLn(F,'APDEX_F=',ApdexF);
- For I:=1 to VarCount do WriteLn(F,'VAR=',VarNames[I],'=',PS(VarDefs[I]));
+ For I:=1 to VarCount do If VarUser[I]Then WriteLn(F,'VAR=',VarNames[I],'=',PS(VarDefs[I]));
  WriteItemsPMT(F,GlobalHeaders);
  WriteCsv(0);
  For G:=1 to GroupCount do With Groups[G]^ do Begin
+  MatchBlocks(G,False);
   WriteLn(F);
-  WriteLn(F,'[THREADGROUP]');
+  If Disabled Then WriteLn(F,'[-THREADGROUP]')
+              Else WriteLn(F,'[THREADGROUP]');
   WriteLn(F,'NAME=',Name);
   WriteLn(F,'THREADS=',Threads);
   WriteLn(F,'RAMPUP=',RampUp);
@@ -3118,19 +3325,28 @@ Begin
    oeNextLoop:WriteLn(F,'ONERROR=NEXTLOOP');
   End;
   If TimerKind<>tkNone Then Begin
+   If(TimerKind and tkOff)<>0 Then Write(F,'-');
    WriteLn(F,'TIMER=',TimerKindName(TimerKind));
    WriteLn(F,'TIMERDELAY=',TimerDelay);
    WriteLn(F,'TIMERRANGE=',TimerRange);
   End;
-  If Throughput>0 Then WriteLn(F,'THROUGHPUT=',RStr(Throughput,2));
+  If Throughput>0 Then WriteLn(F,'THROUGHPUT=',RStr(Throughput,2)) Else
+  If Throughput<0 Then WriteLn(F,'-THROUGHPUT=',RStr(-Throughput,2));
   WriteItemsPMT(F,Headers);
   WriteItemsPMT(F,Asserts);
   WriteCsv(G);
   For I:=FirstStep to LastStep do Begin
    S:=Steps[I];
    WriteLn(F);
-   WriteLn(F,'[',StepKindName(S^.Kind),']');
-   If S^.Kind<>skTxEnd Then WriteLn(F,'NAME=',S^.Name);
+   Write(F,'[');
+   If S^.Disabled Then Write(F,'-');
+   If IsBlockEnd(S^.Kind)Then Begin
+    If S^.TxMatch>0 Then WriteLn(F,EndSectionName(Steps[S^.TxMatch]^.Kind),']')
+                    Else WriteLn(F,'END]');
+    Continue;
+   End;
+   WriteLn(F,StepKindName(S^.Kind),']');
+   WriteLn(F,'NAME=',S^.Name);
    Case S^.Kind of
     skHttp:Begin
      WriteLn(F,'METHOD=',S^.Method);
@@ -3160,11 +3376,17 @@ Begin
     End;
     skDns:WriteLn(F,'HOST=',PS(S^.Url));
     skPause:WriteLn(F,'DURATION=',S^.Size);
+    skLoop:If S^.Size<0 Then WriteLn(F,'COUNT=INFINITE')
+                        Else WriteLn(F,'COUNT=',S^.Size);
    End;
    If S^.Timeout>0 Then WriteLn(F,'TIMEOUT=',S^.Timeout);
-   If S^.Once Then WriteLn(F,'ONCE=true');
-   If PS(S^.Cond)<>''Then WriteLn(F,'IF=',PS(S^.Cond));
+   If S^.Once and(S^.Kind<>skOnce)Then WriteLn(F,'ONCE=true');
+   If PS(S^.Cond)<>''Then Begin
+    If S^.Kind in[skIf,skWhile]Then WriteLn(F,'CONDITION=',PS(S^.Cond))
+                               Else WriteLn(F,'IF=',PS(S^.Cond));
+   End;
    If S^.TimerKind<>tkNone Then Begin
+    If(S^.TimerKind and tkOff)<>0 Then Write(F,'-');
     WriteLn(F,'TIMER=',TimerKindName(S^.TimerKind));
     WriteLn(F,'TIMERDELAY=',S^.TimerDelay);
     WriteLn(F,'TIMERRANGE=',S^.TimerRange);
@@ -3175,6 +3397,16 @@ Begin
    WriteItemsPMT(F,S^.Asserts);
    WriteItemsPMT(F,S^.Extracts);
   End;
+ End;
+ P:=Listeners;
+ While P<>NIL do Begin
+  WriteLn(F);
+  If P^.Off Then WriteLn(F,'[-LISTENER]')
+            Else WriteLn(F,'[LISTENER]');
+  WriteLn(F,'NAME=',PS(P^.A));
+  WriteLn(F,'TYPE=',ListenerTypeName(P^.Kind));
+  If PS(P^.B)<>''Then WriteLn(F,'FILE=',PS(P^.B));
+  P:=P^.Next;
  End;
  Close(F);
  SavePlanPMT:=True;
@@ -3326,6 +3558,8 @@ Var
  JElem:String[40];
  JElemOwner:Byte;
  JElemSkip:Boolean;
+ JElemOff:Boolean;      { Element desactive (enabled="false") }
+ JLst:PItem;            { Recepteur en cours }
  JStep:PStep;
  JTargetStep:PStep;
  JTargetLevel:Byte;     { okSampler, okGroup, okPlan }
@@ -3505,15 +3739,19 @@ End;
 
 Procedure JAddAssert(Kind:Byte;Const A:String;N:LongInt);
 Begin
+ LastItem:=NIL;
  If JTargetLevel=okSampler Then AddItem(JTargetStep^.Asserts,Kind,A,'','','',N) Else
  If(JTargetLevel=okGroup)and(GroupCount>0)Then AddItem(Groups[GroupCount]^.Asserts,Kind,A,'','','',N)
   Else JWarn('assertion globale');
+ If JElemOff and(LastItem<>NIL)Then LastItem^.Off:=True;
 End;
 
 Procedure JAddExtract(Kind:Byte;Const A,B,C,D:String;N:LongInt);
 Begin
+ LastItem:=NIL;
  If JTargetLevel=okSampler Then AddItem(JTargetStep^.Extracts,Kind,A,B,C,D,N)
                            Else JWarn('extracteur hors echantillonneur');
+ If JElemOff and(LastItem<>NIL)Then LastItem^.Off:=True;
 End;
 
 Procedure JStartElement(Const Tag:String);
@@ -3523,7 +3761,9 @@ Var
  G:Integer;
 Begin
  JElem:=Tag;
- JElemSkip:=JInSkip or(XAttr('enabled')='false');
+ JElemOff:=XAttr('enabled')='false';
+ JElemSkip:=False;
+ JLst:=NIL;
  JElemOwner:=okOther;
  JStep:=NIL;
  JResetTemp;
@@ -3546,7 +3786,10 @@ Begin
  If(Tag='ThreadGroup')or(Tag='SetupThreadGroup')or(Tag='PostThreadGroup')Then Begin
   JElemOwner:=okGroup;
   G:=NewGroup(TestName);
-  If G>0 Then Groups[G]^.Loops:=1;
+  If G>0 Then Begin
+   Groups[G]^.Loops:=1;
+   Groups[G]^.Disabled:=JElemOff;
+  End;
  End
   Else
  If(Tag='HTTPSamplerProxy')or(Tag='HTTPSampler')or(Tag='HTTPSampler2')Then Begin
@@ -3574,8 +3817,16 @@ Begin
   JStep:=NewStep(skTxBegin);
  End
   Else
- If Tag='OnceOnlyController'Then JElemOwner:=okOnce Else
- If Tag='GenericController'Then JElemOwner:=okOther Else
+ If(Tag='OnceOnlyController')or(Tag='IfController')or(Tag='LoopController')or
+   (Tag='WhileController')or(Tag='GenericController')Then Begin
+  JElemOwner:=okTx;
+  If Tag='OnceOnlyController'Then JStep:=NewStep(skOnce) Else
+  If Tag='IfController'Then JStep:=NewStep(skIf) Else
+  If Tag='LoopController'Then JStep:=NewStep(skLoop) Else
+  If Tag='WhileController'Then JStep:=NewStep(skWhile)
+                          Else JStep:=NewStep(skSimple);
+ End
+  Else
  If(Tag='HeaderManager')or(Tag='CookieManager')or(Tag='ConfigTestElement')or
    (Tag='Arguments')or(Tag='CSVDataSet')or(Tag='ConstantTimer')or
    (Tag='UniformRandomTimer')or(Tag='GaussianRandomTimer')or
@@ -3583,14 +3834,28 @@ Begin
    (Tag='DurationAssertion')or(Tag='SizeAssertion')or(Tag='BoundaryExtractor')or
    (Tag='RegexExtractor')or(Tag='JSONPostProcessor')Then Begin
   JElemOwner:=okConfig;
-  If Tag='CookieManager'Then UseCookies:=True;
+  If(Tag='CookieManager')and Not JElemOff Then UseCookies:=True;
   If Tag='CSVDataSet'Then Begin
    JCsv:=NewCsv;
+   JCsv^.Disabled:=JElemOff;
    If JTargetLevel=okPlan Then JCsv^.Group:=0;
   End;
  End
   Else
- If(Tag='ResultCollector')or(Tag='Summariser')or(Tag='BackendListener')or
+ If Tag='ResultCollector'Then Begin
+  JElemOwner:=okConfig;
+  TestName:=XAttr('guiclass');
+  If TestName='StatVisualizer'Then G:=lkAggregate Else
+  If TestName='ViewResultsFullVisualizer'Then G:=lkTree Else
+  If(TestName='GraphVisualizer')or(TestName='RespTimeGraphVisualizer')Then G:=lkGraph Else
+  If TestName='SimpleDataWriter'Then G:=lkWriter
+                                Else G:=lkSummary;
+  JLst:=AddItem(Listeners,G,XAttr('testname'),'','','',0);
+  JLst^.Off:=JElemOff;
+  TestName:='';
+ End
+  Else
+ If(Tag='Summariser')or(Tag='BackendListener')or
    (Tag='CacheManager')or(Tag='AuthManager')or(Tag='DNSCacheManager')Then JElemOwner:=okOther
   Else
  Begin
@@ -3599,7 +3864,7 @@ Begin
  End;
  If(JStep<>NIL)Then Begin
   If TestName<>''Then JStep^.Name:=Copy(TestName,1,80);
-  If JInOnce Then JStep^.Once:=True;
+  JStep^.Disabled:=JElemOff;
  End;
 End;
 
@@ -3628,6 +3893,21 @@ Begin
  If JElem='TestPlan'Then Begin
   If PN='TestPlan.serialize_threadgroups'Then SerialGroups:=StrToBool(V,False) Else
   If PN='TestPlan.comments'Then PlanComment:=V;
+ End
+  Else
+ If JElem='ResultCollector'Then Begin
+  If JLst<>NIL Then Begin
+   If PN='filename'Then SetPStr(JLst^.B,V) Else
+   If(PN='TestPlan.comments')and(V='PMETER|HTML')Then JLst^.Kind:=lkHtml;
+  End;
+ End
+  Else
+ If(JStep<>NIL)and(JStep^.Kind in[skIf,skWhile,skLoop,skOnce,skSimple,skTxBegin])Then Begin
+  If(PN='IfController.condition')or(PN='WhileController.condition')Then SetPStr(JStep^.Cond,V) Else
+  If PN='LoopController.loops'Then JStep^.Size:=StrToLong(V,1) Else
+  If PN='LoopController.continue_forever'Then Begin
+   If StrToBool(V,False)and(JStep^.Size<=0)Then JStep^.Size:=-1;
+  End;
  End
   Else
  If(JElemOwner=okGroup)and(GroupCount>0)Then With Groups[GroupCount]^ do Begin
@@ -3760,6 +4040,7 @@ Begin
   If(JTargetLevel=okGroup)and(GroupCount>0)Then
    AddItem(Groups[GroupCount]^.Headers,ikHeader,JArgName+': '+JArgValue,'','','',0)
   Else AddItem(GlobalHeaders,ikHeader,JArgName+': '+JArgValue,'','','',0);
+  If JElemOff Then LastItem^.Off:=True;
  End
   Else
  If(JElemType='HTTPArgument')or(JElemType='Argument')Then Begin
@@ -3835,7 +4116,7 @@ Begin
    WriteLn('Avertissement : groupe "',Groups[GroupCount]^.Name,'" en boucle infinie.');
  End
   Else
- If JElem='ConfigTestElement'Then Begin
+ If(JElem='ConfigTestElement')and Not JElemOff Then Begin
   If JDomain<>''Then BaseUrl:=JUrlOf(JProto,JDomain,JPort,'');
   If(BaseUrl<>'')and(BaseUrl[Length(BaseUrl)]='/')Then Delete(BaseUrl,Length(BaseUrl),1);
  End
@@ -3844,6 +4125,7 @@ Begin
   If JElem='ConstantTimer'Then K:=tkConstant Else
   If JElem='UniformRandomTimer'Then K:=tkUniform
                                Else K:=tkGaussian;
+  If JElemOff Then K:=K or tkOff;
   If JTargetLevel=okSampler Then Begin
    JTargetStep^.TimerKind:=K;
    JTargetStep^.TimerDelay:=JTimerDelay;
@@ -3858,7 +4140,10 @@ Begin
  End
   Else
  If JElem='ConstantThroughputTimer'Then Begin
-  If GroupCount>0 Then Groups[GroupCount]^.Throughput:=JThroughput;
+  If GroupCount>0 Then Begin
+   Groups[GroupCount]^.Throughput:=JThroughput;
+   If JElemOff Then Groups[GroupCount]^.Throughput:=-Abs(JThroughput);
+  End;
  End
   Else
  If JElem='ResponseAssertion'Then Begin
@@ -4145,15 +4430,33 @@ End;
 Function ExportJMX(Const FileName:String):Boolean;
 Var
  F:Text;
- G,I,Lvl:Integer;
+ G,I,Lvl,Wrap:Integer;
  S:PStep;
  P:PItem;
  C:PCsv;
  Proto,Host,Port,Path,A,B:String;
+ ExpOff:Boolean;
 
  Procedure Ln(Const T:String);
  Begin
   WriteLn(F,PadR('',Lvl*2),T);
+ End;
+
+  { Element de test : ajoute l'attribut enabled }
+ Function Tc(Const T:String):String;
+ Var
+  K:Integer;
+  E:String;
+ Begin
+  If(Copy(T,1,12)<>'<elementProp')and(Pos(' testname="',T)>0)and(Copy(T,Length(T),1)='>')Then Begin
+   If ExpOff Then E:=' enabled="false"'
+             Else E:=' enabled="true"';
+   If Copy(T,Length(T)-1,2)='/>'Then K:=Length(T)-1
+                                Else K:=Length(T);
+   Tc:=Copy(T,1,K-1)+E+Copy(T,K,2);
+  End
+   Else
+  Tc:=T;
  End;
 
  Procedure SProp(Const N,V:String);
@@ -4168,7 +4471,7 @@ Var
 
  Procedure Open(Const T:String);
  Begin
-  Ln(T);
+  Ln(Tc(T));
   Inc(Lvl);
  End;
 
@@ -4183,6 +4486,12 @@ Var
   Q:PItem;
  Begin
   If L=NIL Then Exit;
+  ExpOff:=True;
+  Q:=L;
+  While Q<>NIL do Begin
+   If Not Q^.Off Then ExpOff:=False;
+   Q:=Q^.Next;
+  End;
   Open('<HeaderManager guiclass="HeaderPanel" testclass="HeaderManager" testname="Gestionnaire d''en-tetes">');
   Open('<collectionProp name="HeaderManager.headers">');
   Q:=L;
@@ -4197,10 +4506,13 @@ Var
   Close_('</collectionProp>');
   Close_('</HeaderManager>');
   Ln('<hashTree/>');
+  ExpOff:=False;
  End;
 
  Procedure Timer(K:Byte;D,R:LongInt);
  Begin
+  ExpOff:=(K and tkOff)<>0;
+  K:=K and $7F;
   Case K of
    tkConstant:Begin
     Open('<ConstantTimer guiclass="ConstantTimerGui" testclass="ConstantTimer" testname="Minuterie constante">');
@@ -4220,6 +4532,7 @@ Var
     Ln('<hashTree/>');
    End;
   End;
+  ExpOff:=False;
  End;
 
  Procedure WriteAsserts(L:PItem);
@@ -4230,6 +4543,7 @@ Var
  Begin
   Q:=L;
   While Q<>NIL do Begin
+   ExpOff:=Q^.Off;
    If Q^.Kind in[akBodyContains,akBodyNotContains,akBodyEquals,akBodyNotEquals,
                  akHeaderContains,akHeaderNotContains,akCodeIs,akCodeIsNot]Then Begin
     Field:='Assertion.response_data';
@@ -4311,6 +4625,7 @@ Var
    End;
    Q:=Q^.Next;
   End;
+  ExpOff:=False;
  End;
 
  Procedure CsvConfigs(Grp:Integer);
@@ -4318,6 +4633,7 @@ Var
   C:=CsvList;
   While C<>NIL do Begin
    If C^.Group=Grp Then Begin
+    ExpOff:=C^.Disabled;
     Open('<CSVDataSet guiclass="TestBeanGUI" testclass="CSVDataSet" testname="Donnees CSV">');
     SProp('filename',C^.FileName);
     SProp('fileEncoding','');
@@ -4331,6 +4647,7 @@ Var
     SProp('shareMode','shareMode.all');
     Close_('</CSVDataSet>');
     Ln('<hashTree/>');
+    ExpOff:=False;
    End;
    C:=C^.Next;
   End;
@@ -4345,6 +4662,7 @@ Begin
   Exit;
  End;
  Lvl:=0;
+ ExpOff:=False;
  Ln('<?xml version="1.0" encoding="UTF-8"?>');
  Open('<jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">');
  Open('<hashTree>');
@@ -4354,7 +4672,7 @@ Begin
  BProp('TestPlan.serialize_threadgroups',SerialGroups);
  Open('<elementProp name="TestPlan.user_defined_variables" elementType="Arguments" guiclass="ArgumentsPanel" testclass="Arguments" testname="Variables">');
  Open('<collectionProp name="Arguments.arguments">');
- For I:=1 to VarCount do Begin
+ For I:=1 to VarCount do If VarUser[I]Then Begin
   Open('<elementProp name="'+HtmlEsc(VarNames[I])+'" elementType="Argument">');
   SProp('Argument.name',VarNames[I]);
   SProp('Argument.value',PS(VarDefs[I]));
@@ -4389,6 +4707,8 @@ Begin
  End;
  CsvConfigs(0);
  For G:=1 to GroupCount do With Groups[G]^ do Begin
+  MatchBlocks(G,False);
+  ExpOff:=Disabled;
   Open('<ThreadGroup guiclass="ThreadGroupGui" testclass="ThreadGroup" testname="'+HtmlEsc(Name)+'">');
   Case OnError of
    oeStopThread:SProp('ThreadGroup.on_sample_error','stopthread');
@@ -4408,37 +4728,94 @@ Begin
   If Delay>0 Then SProp('ThreadGroup.delay',IStr(Delay))
              Else SProp('ThreadGroup.delay','');
   Close_('</ThreadGroup>');
+  ExpOff:=False;
   Open('<hashTree>');
   HeaderMgr(Headers);
   Timer(TimerKind,TimerDelay,TimerRange);
-  If Throughput>0 Then Begin
+  If Throughput<>0 Then Begin
+   ExpOff:=Throughput<0;
    Open('<ConstantThroughputTimer guiclass="TestBeanGUI" testclass="ConstantThroughputTimer" testname="Debit constant">');
    Ln('<intProp name="calcMode">2</intProp>');
    Open('<doubleProp>');
    Ln('<name>throughput</name>');
-   Ln('<value>'+RStr(Throughput,1)+'</value>');
+   Ln('<value>'+RStr(Abs(Throughput),1)+'</value>');
    Ln('<savedValue>0.0</savedValue>');
    Close_('</doubleProp>');
    Close_('</ConstantThroughputTimer>');
    Ln('<hashTree/>');
+   ExpOff:=False;
   End;
   WriteAsserts(Asserts);
   CsvConfigs(G);
   For I:=FirstStep to LastStep do Begin
    S:=Steps[I];
+   ExpOff:=S^.Disabled;
+   If IsBlockEnd(S^.Kind)Then Begin
+    Close_('</hashTree>');
+    Continue;
+   End;
+   If IsBlockBegin(S^.Kind)Then Begin
+    Case S^.Kind of
+     skTxBegin:Begin
+      Open('<TransactionController guiclass="TransactionControllerGui" testclass="TransactionController" testname="'+
+           HtmlEsc(S^.Name)+'">');
+      BProp('TransactionController.includeTimers',False);
+      Close_('</TransactionController>');
+     End;
+     skOnce:Begin
+      Open('<OnceOnlyController guiclass="OnceOnlyControllerGui" testclass="OnceOnlyController" testname="'+
+           HtmlEsc(S^.Name)+'"/>');
+      Dec(Lvl);
+     End;
+     skIf:Begin
+      Open('<IfController guiclass="IfControllerPanel" testclass="IfController" testname="'+HtmlEsc(S^.Name)+'">');
+      SProp('IfController.condition',PS(S^.Cond));
+      BProp('IfController.evaluateAll',False);
+      BProp('IfController.useExpression',False);
+      Close_('</IfController>');
+     End;
+     skLoop:Begin
+      Open('<LoopController guiclass="LoopControlPanel" testclass="LoopController" testname="'+HtmlEsc(S^.Name)+'">');
+      BProp('LoopController.continue_forever',S^.Size<0);
+      SProp('LoopController.loops',IStr(S^.Size));
+      Close_('</LoopController>');
+     End;
+     skWhile:Begin
+      Open('<WhileController guiclass="WhileControllerGui" testclass="WhileController" testname="'+HtmlEsc(S^.Name)+'">');
+      SProp('WhileController.condition',PS(S^.Cond));
+      Close_('</WhileController>');
+     End;
+     Else Begin
+      Open('<GenericController guiclass="LogicControllerGui" testclass="GenericController" testname="'+
+           HtmlEsc(S^.Name)+'"/>');
+      Dec(Lvl);
+     End;
+    End;
+    ExpOff:=False;
+    Open('<hashTree>');
+    Continue;
+   End;
+    { Echantillonneur execute une seule fois ou sous condition : il est
+      place dans un controleur Une seule fois ou Si }
+   Wrap:=0;
+   If S^.Once Then Begin
+    ExpOff:=False;
+    Open('<OnceOnlyController guiclass="OnceOnlyControllerGui" testclass="OnceOnlyController" testname="Une seule fois"/>');
+    Dec(Lvl);
+    Open('<hashTree>');
+    Inc(Wrap);
+   End;
+   If PS(S^.Cond)<>''Then Begin
+    ExpOff:=False;
+    Open('<IfController guiclass="IfControllerPanel" testclass="IfController" testname="Si">');
+    SProp('IfController.condition',PS(S^.Cond));
+    BProp('IfController.evaluateAll',False);
+    Close_('</IfController>');
+    Open('<hashTree>');
+    Inc(Wrap);
+   End;
+   ExpOff:=S^.Disabled;
    Case S^.Kind of
-    skTxBegin:Begin
-     Open('<TransactionController guiclass="TransactionControllerGui" testclass="TransactionController" testname="'+
-          HtmlEsc(S^.Name)+'">');
-     BProp('TransactionController.includeTimers',False);
-     Close_('</TransactionController>');
-     Open('<hashTree>');
-     Continue;
-    End;
-    skTxEnd:Begin
-     Close_('</hashTree>');
-     Continue;
-    End;
     skHttp:Begin
      SplitUrlText(PS(S^.Url),Proto,Host,Port,Path);
      Open('<HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="'+
@@ -4538,15 +4915,72 @@ Begin
      Close_('</DebugSampler>');
     End;
    End;
+   ExpOff:=False;
    Open('<hashTree>');
    HeaderMgr(S^.Headers);
    Timer(S^.TimerKind,S^.TimerDelay,S^.TimerRange);
    WriteAsserts(S^.Asserts);
    WriteAsserts(S^.Extracts);
    Close_('</hashTree>');
+   While Wrap>0 do Begin
+    Close_('</hashTree>');
+    Dec(Wrap);
+   End;
   End;
   Close_('</hashTree>');
  End;
+  { Recepteurs }
+ P:=Listeners;
+ While P<>NIL do Begin
+  ExpOff:=P^.Off;
+  Case P^.Kind of
+   lkAggregate:A:='StatVisualizer';
+   lkTree:A:='ViewResultsFullVisualizer';
+   lkGraph:A:='GraphVisualizer';
+   lkWriter:A:='SimpleDataWriter';
+   Else A:='SummaryReport';
+  End;
+  Open('<ResultCollector guiclass="'+A+'" testclass="ResultCollector" testname="'+HtmlEsc(PS(P^.A))+'">');
+  BProp('ResultCollector.error_logging',False);
+  Open('<objProp>');
+  Ln('<name>saveConfig</name>');
+  Open('<value class="SampleSaveConfiguration">');
+  Ln('<time>true</time>');
+  Ln('<latency>true</latency>');
+  Ln('<timestamp>true</timestamp>');
+  Ln('<success>true</success>');
+  Ln('<label>true</label>');
+  Ln('<code>true</code>');
+  Ln('<message>true</message>');
+  Ln('<threadName>true</threadName>');
+  Ln('<dataType>true</dataType>');
+  Ln('<encoding>false</encoding>');
+  Ln('<assertions>true</assertions>');
+  Ln('<subresults>true</subresults>');
+  Ln('<responseData>false</responseData>');
+  Ln('<samplerData>false</samplerData>');
+  Ln('<xml>false</xml>');
+  Ln('<fieldNames>true</fieldNames>');
+  Ln('<responseHeaders>false</responseHeaders>');
+  Ln('<requestHeaders>false</requestHeaders>');
+  Ln('<responseDataOnError>false</responseDataOnError>');
+  Ln('<saveAssertionResultsFailureMessage>true</saveAssertionResultsFailureMessage>');
+  Ln('<assertionsResultsToSave>0</assertionsResultsToSave>');
+  Ln('<bytes>true</bytes>');
+  Ln('<sentBytes>true</sentBytes>');
+  Ln('<url>true</url>');
+  Ln('<threadCounts>true</threadCounts>');
+  Ln('<idleTime>true</idleTime>');
+  Ln('<connectTime>true</connectTime>');
+  Close_('</value>');
+  Close_('</objProp>');
+  SProp('filename',PS(P^.B));
+  If P^.Kind=lkHtml Then SProp('TestPlan.comments','PMETER|HTML');
+  Close_('</ResultCollector>');
+  Ln('<hashTree/>');
+  P:=P^.Next;
+ End;
+ ExpOff:=False;
  Close_('</hashTree>');
  Close_('</hashTree>');
  Close_('</jmeterTestPlan>');
@@ -5208,6 +5642,10 @@ Var
 Begin
  Res:=True;
  While L<>NIL do Begin
+  If L^.Off Then Begin
+   L:=L^.Next;
+   Continue;
+  End;
   Ok:=True;
   Msg:='';
   T:=Subst(V,PS(L^.A));
@@ -5379,6 +5817,10 @@ Var
  Found:Boolean;
 Begin
  While L<>NIL do Begin
+  If L^.Off Then Begin
+   L:=L^.Next;
+   Continue;
+  End;
   Case L^.Kind of
    xkBoundary:Found:=ExtractBoundary(V^.BodyBuf,V^.BodyLen,Subst(V,PS(L^.B)),Subst(V,PS(L^.C)),L^.N,Value);
    xkJson:Found:=ExtractJson(V^.BodyBuf,V^.BodyLen,PS(L^.B),Value);
@@ -5570,7 +6012,7 @@ Begin
  ItemsHave:=False;
  U:=UpStr(Name)+':';
  While L<>NIL do Begin
-  If StartsWith(UpStr(Trim(PS(L^.A))),U)Then Begin
+  If StartsWith(UpStr(Trim(PS(L^.A))),U)and Not L^.Off Then Begin
    ItemsHave:=True;
    Exit;
   End;
@@ -5593,8 +6035,10 @@ End;
 Procedure ReqAddHeaders(V:PVU;L:PItem);
 Begin
  While L<>NIL do Begin
-  ReqAdd(V,Subst(V,PS(L^.A)));
-  ReqAdd(V,#13#10);
+  If Not L^.Off Then Begin
+   ReqAdd(V,Subst(V,PS(L^.A)));
+   ReqAdd(V,#13#10);
+  End;
   L:=L^.Next;
  End;
 End;
@@ -5871,6 +6315,12 @@ End;
 
 Procedure VUFinish(V:PVU);Forward;
 
+{$IFDEF PMGUI}
+Procedure GuiCaptureSample(V:PVU;S:PStep;Ok:Boolean;Code:Word;Const CodeStr,Msg,Fail,Target:String;
+                           El,Lat,Con:LongInt);Forward;
+Procedure GuiPump;Forward;
+{$ENDIF}
+
 Procedure CloseTransaction(V:PVU);
 Var
  El:LongInt;
@@ -5929,6 +6379,10 @@ Begin
                    Else Target:=Subst(V,PS(S^.Url));
  RecordSample(V,V^.LabelIdx,Round(V^.T0),El,Lat,Con,V^.RecvBytes,V^.SentBytes,
               Code,CodeStr,Msg,Ok,F,Target);
+ V^.LastOk:=Ok;
+ {$IFDEF PMGUI}
+  If GuiCapture Then GuiCaptureSample(V,S,Ok,Code,CodeStr,Msg,F,Target,El,Lat,Con);
+ {$ENDIF}
  If V^.TxActive Then Begin
   Inc(V^.TxCount);
   Inc(V^.TxBytes,V^.RecvBytes);
@@ -5955,7 +6409,7 @@ Begin
    V^.StepIdx:=G^.LastStep+1;
   End;
  End;
- If(S^.Think>0)and(V^.State=vsReady)and Not V^.StopNow Then Begin
+ If(S^.Think>0)and(V^.State=vsReady)and Not V^.StopNow and Not IgnoreTimers Then Begin
   V^.State:=vsTimer;
   V^.WakeAt:=NowMs+S^.Think;
  End;
@@ -6707,7 +7161,7 @@ Begin
  ReadCsvFor:=True;
  C:=CsvList;
  While C<>NIL do Begin
-  If(C^.Group=0)or(C^.Group=V^.Group)Then Begin
+  If((C^.Group=0)or(C^.Group=V^.Group))and Not C^.Disabled Then Begin
    If Not C^.IsOpen and Not C^.AtEnd Then Begin
     Assign(C^.F,C^.FileName);
     {$I-}Reset(C^.F);{$I+}
@@ -6783,6 +7237,10 @@ Var
  D,N,Start,Interval:Real;
 Begin
  G:=Groups[V^.Group];
+ If IgnoreTimers Then Begin
+  ComputeDelay:=0;
+  Exit;
+ End;
  D:=TimerValue(G^.TimerKind,G^.TimerDelay,G^.TimerRange)+
     TimerValue(S^.TimerKind,S^.TimerDelay,S^.TimerRange);
  If G^.Throughput>0 Then Begin
@@ -6884,10 +7342,11 @@ End;
  { Execute les elements du plan jusqu'au prochain echantillonneur }
 Procedure VUAdvance(V:PVU);
 Var
- S:PStep;
+ S,B:PStep;
  G:PGroup;
  D:Real;
  Guard:Integer;
+ Sk:Boolean;
 Begin
  G:=Groups[V^.Group];
  Guard:=0;
@@ -6910,14 +7369,51 @@ Begin
    Continue;
   End;
   S:=Steps[V^.StepIdx];
+   { Element desactive : il est ignore avec tout son contenu }
+  If S^.Skip Then Begin
+   If IsBlockBegin(S^.Kind)and(S^.TxMatch>0)Then V^.StepIdx:=S^.TxMatch+1
+                                            Else Inc(V^.StepIdx);
+   Continue;
+  End;
   If S^.Kind=skTxEnd Then Begin
    CloseTransaction(V);
    Inc(V^.StepIdx);
    Continue;
   End;
-  If(S^.Once and(V^.Iter>1))or((PS(S^.Cond)<>'')and Not EvalCond(V,PS(S^.Cond)))Then Begin
-   If(S^.Kind=skTxBegin)and(S^.TxMatch>0)Then V^.StepIdx:=S^.TxMatch+1
-                                         Else Inc(V^.StepIdx);
+   { Fin d'un controleur logique }
+  If S^.Kind=skCtlEnd Then Begin
+   B:=NIL;
+   If S^.TxMatch>0 Then B:=Steps[S^.TxMatch];
+   If B=NIL Then Inc(V^.StepIdx) Else
+   If B^.Kind=skLoop Then Begin
+    Inc(V^.LoopCnt[B^.Depth]);
+    If(B^.Size<0)or(V^.LoopCnt[B^.Depth]<B^.Size)Then V^.StepIdx:=S^.TxMatch+1
+                                                 Else Inc(V^.StepIdx);
+   End
+    Else
+   If B^.Kind=skWhile Then Begin
+    V^.Back:=True;
+    V^.StepIdx:=S^.TxMatch;
+   End
+    Else
+   Inc(V^.StepIdx);
+   Continue;
+  End;
+  Sk:=(S^.Once and(V^.Iter>1))or((PS(S^.Cond)<>'')and Not EvalCond(V,PS(S^.Cond)));
+  Case S^.Kind of
+   skOnce:Sk:=V^.Iter>1;
+   skLoop:Sk:=Sk or(S^.Size=0);
+   skWhile:If PS(S^.Cond)=''Then Sk:=V^.Back and Not V^.LastOk;
+  End;
+  If S^.Kind=skWhile Then V^.Back:=False;
+  If Sk Then Begin
+   If IsBlockBegin(S^.Kind)and(S^.TxMatch>0)Then V^.StepIdx:=S^.TxMatch+1
+                                            Else Inc(V^.StepIdx);
+   Continue;
+  End;
+  If S^.Kind in[skOnce,skIf,skLoop,skWhile,skSimple]Then Begin
+   If S^.Kind=skLoop Then V^.LoopCnt[S^.Depth]:=0;
+   Inc(V^.StepIdx);
    Continue;
   End;
   If S^.Kind=skTxBegin Then Begin
@@ -7033,7 +7529,7 @@ Begin
  End;
  For I:=1 to StepCount do With Steps[I]^ do Begin
   LabelIdx:=-1;
-  If(Kind in[skHttp,skTcp,skFile,skExec,skDns,skTxBegin])and(Pos('${',Name)=0)Then
+  If(Kind in[skHttp,skTcp,skFile,skExec,skDns,skTxBegin])and(Pos('${',Name)=0)and Not Skip Then
    LabelIdx:=LabelGet(Name,Kind=skTxBegin);
  End;
  ActiveVU:=0;
@@ -7044,7 +7540,7 @@ Begin
   Finished:=0;
   Activated:=False;
   NextPace:=0;
-  For T:=1 to Threads do Begin
+  If Not Disabled Then For T:=1 to Threads do Begin
    If VUCount>=MaxVU Then Begin
     WriteLn('Nombre maximal d''unites virtuelles atteint (',MaxVU,').');
     Threads:=T-1;
@@ -7071,6 +7567,7 @@ End;
 
 Function RunTest:Boolean;
 Var
+ SaveJtlName:String;
  I,K:LongInt;
  G:Integer;
  V:PVU;
@@ -7083,6 +7580,8 @@ Begin
  StopRequested:=False;
  AbortTest:=False;
  GlobalCounter:=0;
+ SaveJtlName:=JtlName;
+ If JtlName=''Then JtlName:=ListenerFile(lkWriter);
  OpenOutputs;
  EpochNow(EpochSec,EpochMs);
  StartDateStr:=DateTimeStr;
@@ -7166,7 +7665,8 @@ Begin
   If AllDone Then Break;
    { Groupes consecutifs }
   If SerialGroups Then For G:=2 to GroupCount do If Not Groups[G]^.Activated Then Begin
-   Prev:=Groups[G-1]^.Activated and(Groups[G-1]^.Finished>=Groups[G-1]^.Threads);
+   Prev:=Groups[G-1]^.Activated and(Groups[G-1]^.Disabled or
+         (Groups[G-1]^.Finished>=Groups[G-1]^.Threads));
    If Prev Then ActivateGroup(G,NowMs);
    Break;
   End;
@@ -7185,6 +7685,9 @@ Begin
   {$ENDIF}
   PollKeyboard;
   SummaryTick(False);
+  {$IFDEF PMGUI}
+   If GuiActive Then GuiPump;
+  {$ENDIF}
  Until False;
  TestEndMs:=NowMs;
  EndDateStr:=DateTimeStr;
@@ -7192,6 +7695,7 @@ Begin
  SummaryTick(True);
  FreeVUs;
  CloseOutputs;
+ JtlName:=SaveJtlName;
  HaveResults:=True;
  ResultSource:='Test "'+PlanName+'" du '+StartDateStr;
  If Not Quiet Then Begin
@@ -7336,7 +7840,7 @@ Begin
          PadL('95%',7),PadL('99%',7),PadL('Min',6),PadL('Max',7),PadL('Erreur',8),
          PadL('Debit/s',9),PadL('Ko/s',8));
  WriteLn(Dashes(103));
- For I:=1 to LabelCount do PrintStatRow(Labels[I],I);
+ For I:=1 to LabelCount do If Labels[I].Count>0 Then PrintStatRow(Labels[I],I);
  WriteLn(Dashes(103));
  PrintStatRow(Total,0);
  If Total.Count>0 Then Begin
@@ -7384,7 +7888,7 @@ Begin
  If IOResult<>0 Then Exit;
  WriteLn(F,'Label,# Samples,Average,Median,90% Line,95% Line,99% Line,Min,Max,Error %,',
          'Throughput,Received KB/sec,Sent KB/sec');
- For I:=1 to LabelCount do Row(Labels[I],I);
+ For I:=1 to LabelCount do If Labels[I].Count>0 Then Row(Labels[I],I);
  Row(Total,0);
  Close(F);
  WriteAggregateCsv:=True;
@@ -7615,67 +8119,8 @@ Begin
 End;
 
 { -------------------------------------------------------------------
-  Primitives graphiques (texte, SVG, GDI, VGA)
+  Primitives graphiques (texte, SVG, unite Graph)
   ------------------------------------------------------------------- }
-
-{$IFDEF WINDOWS}
-Function ColorRef(C:Byte):LongWord;
-Var
- H:String;
-Begin
- H:=RGBHex[C];
- ColorRef:=LongWord(HexVal(H[2])*16+HexVal(H[3]))or
-           (LongWord(HexVal(H[4])*16+HexVal(H[5]))shl 8)or
-           (LongWord(HexVal(H[6])*16+HexVal(H[7]))shl 16);
-End;
-{$ENDIF}
-
-{$IFDEF PMVGA}
-Procedure VgaPixel(X,Y:Integer;C:Byte);
-Var
- Ofs:Word;
- Dummy:Byte;
-Begin
- If(X<0)or(X>639)or(Y<0)or(Y>479)Then Exit;
- Ofs:=Y*80+(X shr 3);
- Port[$3CE]:=0;
- Port[$3CF]:=C;
- Port[$3CE]:=1;
- Port[$3CF]:=$0F;
- Port[$3CE]:=8;
- Port[$3CF]:=$80 shr(X and 7);
- Dummy:=Mem[$A000:Ofs];
- Mem[$A000:Ofs]:=$FF;
-End;
-
-Procedure VgaClear(C:Byte);
-Var
- I:Word;
- Dummy:Byte;
-Begin
- Port[$3CE]:=0;
- Port[$3CF]:=C;
- Port[$3CE]:=1;
- Port[$3CF]:=$0F;
- Port[$3CE]:=8;
- Port[$3CF]:=$FF;
- For I:=0 to 38399 do Begin
-  Dummy:=Mem[$A000:I];
-  Mem[$A000:I]:=$FF;
- End;
-End;
-
-Procedure VgaChar(X,Y:Integer;Ch:Char;C:Byte);
-Var
- Row,Col:Integer;
- Bits:Byte;
-Begin
- For Row:=0 to 15 do Begin
-  Bits:=Mem[FontSeg:FontOfs+Ord(Ch)*16+Row];
-  For Col:=0 to 7 do If(Bits and($80 shr Col))<>0 Then VgaPixel(X+Col,Y+Row,C);
- End;
-End;
-{$ENDIF}
 
 Procedure TextPlot(X,Y:LongInt;Ch:Char);
 Begin
@@ -7688,10 +8133,6 @@ Procedure GrLine(X1,Y1,X2,Y2:LongInt;C:Byte);
 Var
  DX,DY,SX,SY,Err,E2:LongInt;
  Ch:Char;
- {$IFDEF WINDOWS}
- Pen,Old:TWinHandle;
- W:LongInt;
- {$ENDIF}
 Begin
  Case GrBackend of
   gbSvg:Begin
@@ -7700,16 +8141,16 @@ Begin
    If Not(C in[clGrid,clAxis,clBlack])Then Write(SvgOut^,' stroke-width="2"');
    WriteLn(SvgOut^,'/>');
   End;
-  {$IFDEF WINDOWS}
-  gbGdi:Begin
-   If C in[clGrid,clAxis,clBlack]Then W:=1
-                                 Else W:=2;
-   Pen:=WinCreatePen(PS_SOLID,W,ColorRef(C));
-   Old:=WinSelectObject(GdiDC,Pen);
-   WinMoveToEx(GdiDC,X1,Y1,NIL);
-   WinLineTo(GdiDC,X2,Y2);
-   WinSelectObject(GdiDC,Old);
-   WinDeleteObject(Pen);
+  {$IFDEF PMGUI}
+  gbBgi:Begin
+   SetColor(C);
+   If C=clGrid Then SetLineStyle(DottedLn,0,NormWidth);
+   Line(X1,Y1,X2,Y2);
+   If C=clGrid Then SetLineStyle(SolidLn,0,NormWidth) Else
+   If Not(C in[clAxis,clBlack])Then Begin
+    If Abs(X2-X1)>=Abs(Y2-Y1)Then Line(X1,Y1+1,X2,Y2+1)
+                             Else Line(X1+1,Y1,X2+1,Y2);
+   End;
   End;
   {$ENDIF}
   Else Begin
@@ -7727,10 +8168,7 @@ Begin
    If Y1<Y2 Then SY:=1 Else SY:=-1;
    Err:=DX+DY;
    While True do Begin
-    If GrBackend=gbText Then TextPlot(X1,Y1,Ch)
-    {$IFDEF PMVGA}
-     Else VgaPixel(X1,Y1,C)
-    {$ENDIF};
+    If GrBackend=gbText Then TextPlot(X1,Y1,Ch);
     If(X1=X2)and(Y1=Y2)Then Break;
     E2:=2*Err;
     If E2>=DY Then Begin
@@ -7749,25 +8187,16 @@ End;
 Procedure GrFill(X1,Y1,X2,Y2:LongInt;C:Byte);
 Var
  X,Y:LongInt;
- {$IFDEF WINDOWS}
- R:TWinRect;
- Br:TWinHandle;
- {$ENDIF}
 Begin
  If X2<X1 Then Begin X:=X1; X1:=X2; X2:=X; End;
  If Y2<Y1 Then Begin Y:=Y1; Y1:=Y2; Y2:=Y; End;
  Case GrBackend of
   gbSvg:WriteLn(SvgOut^,'<rect x="',X1,'" y="',Y1,'" width="',X2-X1+1,'" height="',Y2-Y1+1,
                 '" fill="',RGBHex[C],'"/>');
-  {$IFDEF WINDOWS}
-  gbGdi:Begin
-   R.Left:=X1;
-   R.Top:=Y1;
-   R.Right:=X2+1;
-   R.Bottom:=Y2+1;
-   Br:=WinCreateSolidBrush(ColorRef(C));
-   WinFillRect(GdiDC,R,Br);
-   WinDeleteObject(Br);
+  {$IFDEF PMGUI}
+  gbBgi:Begin
+   SetFillStyle(SolidFill,C);
+   Bar(X1,Y1,X2,Y2);
   End;
   {$ENDIF}
   gbText:Begin
@@ -7780,29 +8209,11 @@ Begin
     {$ENDIF}
    End;
   End;
-  {$IFDEF PMVGA}
-  gbVga:For Y:=Y1 to Y2 do For X:=X1 to X2 do VgaPixel(X,Y,C);
-  {$ENDIF}
  End;
 End;
 
 Function GrTextW(Const S:String):LongInt;
-{$IFDEF WINDOWS}
-Var
- Z:Array[0..255] of Char;
- Sz:TWinPoint;
- I:Integer;
-{$ENDIF}
 Begin
- {$IFDEF WINDOWS}
- If GrBackend=gbGdi Then Begin
-  For I:=1 to Length(S)do Z[I-1]:=S[I];
-  Z[Length(S)]:=#0;
-  If WinGetTextExtentPoint32A(GdiDC,@Z,Length(S),Sz)Then GrTextW:=Sz.X
-                                                   Else GrTextW:=Length(S)*GrCW;
-  Exit;
- End;
- {$ENDIF}
  GrTextW:=Length(S)*GrCW;
 End;
 
@@ -7810,9 +8221,6 @@ End;
 Procedure GrText(X,Y:LongInt;Const S:String;C:Byte;Align:Byte);
 Var
  W,I:LongInt;
- {$IFDEF WINDOWS}
- Z:Array[0..255] of Char;
- {$ENDIF}
 Begin
  W:=GrTextW(S);
  If Align=1 Then X:=X-W div 2 Else
@@ -7823,19 +8231,13 @@ Begin
    If C=clBlack Then Write(SvgOut^,' font-weight="bold"');
    WriteLn(SvgOut^,'>',HtmlAccents(HtmlEsc(S)),'</text>');
   End;
-  {$IFDEF WINDOWS}
-  gbGdi:Begin
-   For I:=1 to Length(S)do Z[I-1]:=S[I];
-   Z[Length(S)]:=#0;
-   WinSetBkMode(GdiDC,BKMODE_TRANSPARENT);
-   WinSetTextColor(GdiDC,ColorRef(C));
-   WinTextOutA(GdiDC,X,Y,@Z,Length(S));
+  {$IFDEF PMGUI}
+  gbBgi:Begin
+   SetColor(C);
+   OutTextXY(X,Y+(GrCH-8)div 2,S);
   End;
   {$ENDIF}
   gbText:For I:=1 to Length(S)do TextPlot(X+I-1,Y,S[I]);
-  {$IFDEF PMVGA}
-  gbVga:For I:=1 to Length(S)do VgaChar(X+(I-1)*8,Y,S[I],C);
-  {$ENDIF}
  End;
 End;
 
@@ -7909,6 +8311,7 @@ Var
  S,I,NT,K,LabelEvery:Integer;
  PX1,PY1,PX2,PY2,XX,YY,BW,LegendH,TitleH,LX:LongInt;
  Valid:Boolean;
+ TS:String;
 
  Function MapX(I:Integer):LongInt;
  Begin
@@ -7943,7 +8346,12 @@ Begin
  If GrBackend=gbText Then PY1:=Y+TitleH+1;
  If GrBackend=gbText Then PY2:=Y+H-2
                      Else PY2:=Y+H-LegendH-GrCH*2;
- GrText(X+W div 2,Y+1,ChTitle+' ('+ChYUnit+')',clBlack,1);
+ TS:=ChTitle+' ('+ChYUnit+')';
+ If GrTextW(TS)>W-4 Then Begin
+  While(Length(TS)>4)and(GrTextW(TS+'..')>W-4)do Dec(TS[0]);
+  TS:=TS+'..';
+ End;
+ GrText(X+W div 2,Y+1,TS,clBlack,1);
   { Grille et graduations }
  For K:=0 to NT do Begin
   YY:=PY2-Round((PY2-PY1)*1.0*K/NT);
@@ -8163,7 +8571,7 @@ Begin
  WriteLn(F,'<tr><th>APDEX</th><th>T (satisfaisant)</th><th>F (tol&eacute;rable)</th>',
          '<th class="l">&Eacute;tiquette</th><th>&Eacute;valuation</th></tr>');
  ApdexRow(0,'Total');
- For I:=1 to LabelCount do ApdexRow(I,Labels[I].Name);
+ For I:=1 to LabelCount do If Labels[I].Count>0 Then ApdexRow(I,Labels[I].Name);
  WriteLn(F,'</table>');
   { Statistiques }
  WriteLn(F,'<h2>Statistiques</h2><table>');
@@ -8171,7 +8579,7 @@ Begin
          '<th>Moyenne</th><th>Min</th><th>Max</th><th>M&eacute;diane</th><th>90e</th><th>95e</th>',
          '<th>99e</th><th>Trans./s</th><th>Re&ccedil;u Ko/s</th><th>Envoy&eacute; Ko/s</th></tr>');
  StatRow(Total,0,True);
- For I:=1 to LabelCount do StatRow(Labels[I],I,False);
+ For I:=1 to LabelCount do If Labels[I].Count>0 Then StatRow(Labels[I],I,False);
  WriteLn(F,'</table>');
  WriteLn(F,'<p style="font-size:12px;color:#666">Temps en millisecondes. Les transactions ne sont pas ',
          'incluses dans la ligne Total.</p>');
@@ -8235,141 +8643,8 @@ Begin
  HtmlReport:=True;
 End;
 
-{ -------------------------------------------------------------------
-  Fenetre graphique (Windows GDI) et mode VGA (DOS)
-  ------------------------------------------------------------------- }
-
-{$IFDEF WINDOWS}
-Procedure PaintGraphs(Wnd:TWinHandle);
-Var
- PS_:TPaintStruct;
- DC,MemDC,Bmp,OldBmp,OldFont:TWinHandle;
- R:TWinRect;
- W,H,CW,CH,Col,Row,M,HeadH:LongInt;
- Sz:TWinPoint;
- Kind:Byte;
- S:String;
-Begin
- DC:=WinBeginPaint(Wnd,PS_);
- WinGetClientRect(Wnd,R);
- W:=R.Right-R.Left;
- H:=R.Bottom-R.Top;
- If(W>50)and(H>50)Then Begin
-  MemDC:=WinCreateCompatibleDC(DC);
-  Bmp:=WinCreateCompatibleBitmap(DC,W,H);
-  OldBmp:=WinSelectObject(MemDC,Bmp);
-  OldFont:=WinSelectObject(MemDC,WinGetStockObject(DEFAULT_GUI_FONT));
-  GdiDC:=MemDC;
-  GrBackend:=gbGdi;
-  If WinGetTextExtentPoint32A(MemDC,'X',1,Sz)Then Begin
-   GrCW:=Sz.X;
-   GrCH:=Sz.Y;
-  End
-   Else
-  Begin
-   GrCW:=7;
-   GrCH:=14;
-  End;
-  GrFill(0,0,W-1,H-1,7);
-  HeadH:=GrCH*3+8;
-  GrFill(0,0,W-1,HeadH-1,1);
-  GrText(12,4,'PMETER - '+PlanName,clWhite,0);
-  S:=IStr(Total.Count)+' echantillons   Erreurs '+RStr(StatErrPct(Total),2)+'%   Moyenne '+
-     RStr(StatAvg(Total),0)+' ms   Debit '+RStr(StatRate(Total),2)+'/s   APDEX '+RStr(Apdex(0),3)+
-     '   (Echap pour fermer)';
-  GrText(12,4+GrCH+4,S,clWhite,0);
-  M:=8;
-  CW:=(W-M*4)div 3;
-  CH:=(H-HeadH-M*3)div 2;
-  For Kind:=1 to gkLast do Begin
-   Col:=(Kind-1)mod 3;
-   Row:=(Kind-1)div 3;
-   PrepChart(Kind,MaxL(CW div 6,10),True);
-   DrawChart(M+Col*(CW+M),HeadH+M+Row*(CH+M),CW,CH);
-  End;
-  WinBitBlt(DC,0,0,W,H,MemDC,0,0,SRCCOPY);
-  WinSelectObject(MemDC,OldFont);
-  WinSelectObject(MemDC,OldBmp);
-  WinDeleteObject(Bmp);
-  WinDeleteDC(MemDC);
- End;
- WinEndPaint(Wnd,PS_);
-End;
-
-Function GraphWndProc(Wnd:TWinHandle;Msg:LongWord;WP:PtrUInt;LP:PtrInt):PtrInt;stdcall;
-Begin
- GraphWndProc:=0;
- Case Msg of
-  WM_PAINT:PaintGraphs(Wnd);
-  WM_ERASEBKGND:GraphWndProc:=1;
-  WM_SIZE:WinInvalidateRect(Wnd,NIL,False);
-  WM_KEYDOWN:If WP=27 Then WinDestroyWindow(Wnd);
-  WM_DESTROY:WinPostQuitMessage(0);
-  Else GraphWndProc:=WinDefWindowProcA(Wnd,Msg,WP,LP);
- End;
-End;
-
-Procedure ShowGraphWindow;
-Var
- WC:TWndClassA;
- M:TWinMsg;
- Inst:TWinHandle;
-Begin
- Inst:=WinGetModuleHandleA(NIL);
- FillChar(WC,SizeOf(WC),0);
- WC.Style:=CS_HREDRAW or CS_VREDRAW;
- WC.WndProc:=@GraphWndProc;
- WC.Instance:=Inst;
- WC.Cursor:=WinLoadCursorA(0,PChar(PtrUInt(32512)));
- WC.ClassName:='PMETERGRAPH';
- WinRegisterClassA(WC);
- GraphWnd:=WinCreateWindowExA(0,'PMETERGRAPH','PMETER - Graphiques du test de charge',
-                              WS_OVERLAPPEDWINDOW or WS_VISIBLE,40,30,1280,820,0,0,Inst,NIL);
- If GraphWnd=0 Then Begin
-  WriteLn('Impossible de creer la fenetre graphique.');
-  Exit;
- End;
- WinShowWindow(GraphWnd,SW_SHOWNORMAL);
- WinUpdateWindow(GraphWnd);
- While WinGetMessageA(M,0,0,0)>0 do Begin
-  WinTranslateMessage(M);
-  WinDispatchMessageA(M);
- End;
-End;
-{$ENDIF}
-
-{$IFDEF PMVGA}
-Procedure ShowGraphVga;
-Var
- R:Registers;
- Kind:Byte;
- K:Word;
-Begin
- R.AX:=$0012;
- Intr($10,R);
- R.AX:=$1130;
- R.BH:=6;
- Intr($10,R);
- FontSeg:=R.ES;
- FontOfs:=R.BP;
- GrBackend:=gbVga;
- GrCW:=8;
- GrCH:=16;
- Kind:=1;
- While Kind<=gkLast do Begin
-  VgaClear(clWhite);
-  GrFill(0,0,639,19,1);
-  GrText(4,2,'PMETER - graphique '+IStr(Kind)+'/'+IStr(gkLast)+
-         ' (touche : suivant, Echap : quitter)',clWhite,0);
-  PrepChart(Kind,70,True);
-  DrawChart(0,22,640,458);
-  K:=DosReadKey;
-  If Lo(K)=27 Then Break;
-  Inc(Kind);
- End;
- R.AX:=$0003;
- Intr($10,R);
-End;
+{$IFDEF PMGUI}
+Procedure GuiShowCharts;Forward;
 {$ENDIF}
 
 Procedure ShowGraphs;
@@ -8378,16 +8653,12 @@ Begin
   WriteLn('Aucun resultat a afficher.');
   Exit;
  End;
- {$IFDEF WINDOWS}
-  ShowGraphWindow;
+ {$IFDEF PMGUI}
+  GuiShowCharts;
  {$ELSE}
-  {$IFDEF PMVGA}
-   ShowGraphVga;
-  {$ELSE}
-   PrintConsoleCharts;
-   PrintTextChart(gkThreads);
-   PrintTextChart(gkBytes);
-  {$ENDIF}
+  PrintConsoleCharts;
+  PrintTextChart(gkThreads);
+  PrintTextChart(gkBytes);
  {$ENDIF}
 End;
 
@@ -8647,7 +8918,13 @@ Begin
  WriteLn('          PMETER /EXEC:programme /COUNT:nombre [/LOG:fichier]');
  WriteLn('          PMETER /REPORT:resultats.jtl [/HTML:rapport.html] [/GRAPH]');
  WriteLn('          PMETER -n -t plan.jmx -l resultats.jtl -e -o rapport.html  (style JMeter)');
+ {$IFDEF PMGUI}
+ WriteLn('          PMETER [plan.pmt|plan.jmx]  (interface graphique, ou /GUI[:plan])');
+ WriteLn('          PMETER /MENU              (menu interactif en mode texte)');
+ {$ELSE}
  WriteLn('          PMETER                    (menu interactif)');
+ WriteLn('          PMETER plan.pmt|plan.jmx  (execute le plan, comme /PLAN)');
+ {$ENDIF}
  WriteLn;
  WriteLn('Plan et charge :');
  WriteLn(' /PLAN:fichier     Plan de test PMETER (.PMT) ou Apache JMeter (.JMX)');
@@ -8789,6 +9066,7 @@ End;
 Procedure ProduceOutputs;
 Begin
  If Not HaveResults Then Exit;
+ If HtmlName=''Then HtmlName:=ListenerFile(lkHtml);
  If Not Quiet Then ShowReport;
  If HtmlName<>''Then Begin
   If HtmlReport(HtmlName)Then Begin
@@ -8950,6 +9228,9031 @@ Begin
  Until(C='Q')or(C='0');
 End;
 
+{$IFDEF PMGUI}
+{ ====================================================================
+  Interface graphique : editeur arborescent de plans de test a la
+  maniere de JMeter. Tout l'affichage (menus deroulants, menus
+  contextuels, barre d'outils, arbre, panneau de proprietes, boites
+  de dialogue, tableaux et graphiques) est dessine avec l'unite Graph
+  de Pascal. Les entrees (clavier, souris) proviennent du BIOS sous
+  DOS et des crochets de l'unite Graph sous Windows.
+  ==================================================================== }
+
+{$IFDEF WINDOWS}
+Const
+ WM_KEYDOWN_=$0100;
+ WM_CHAR_=$0102;
+ WM_LBUTTONDOWN_=$0201;
+ WM_LBUTTONUP_=$0202;
+ WM_LBUTTONDBLCLK_=$0203;
+ WM_RBUTTONDOWN_=$0204;
+ WM_RBUTTONUP_=$0205;
+ WM_RBUTTONDBLCLK_=$0206;
+ VK_SHIFT_=$10;
+ VK_CONTROL_=$11;
+ VK_LBUTTON_=$01;
+ CF_TEXT_=1;
+ GMEM_MOVEABLE_=$0002;
+
+Function WinGetCursorPos(Var P:TWinPoint):LongBool;stdcall;external Dll_user32 name 'GetCursorPos';
+Function WinScreenToClient(Wnd:TWinHandle;Var P:TWinPoint):LongBool;stdcall;
+         external Dll_user32 name 'ScreenToClient';
+Function WinGetKeyState(Key:LongInt):SmallInt;stdcall;external Dll_user32 name 'GetKeyState';
+Function WinGetAsyncKeyState(Key:LongInt):SmallInt;stdcall;external Dll_user32 name 'GetAsyncKeyState';
+Function WinIsWindow(Wnd:TWinHandle):LongBool;stdcall;external Dll_user32 name 'IsWindow';
+Function WinOpenClipboard(Wnd:TWinHandle):LongBool;stdcall;external Dll_user32 name 'OpenClipboard';
+Function WinCloseClipboard:LongBool;stdcall;external Dll_user32 name 'CloseClipboard';
+Function WinEmptyClipboard:LongBool;stdcall;external Dll_user32 name 'EmptyClipboard';
+Function WinSetClipboardData(Fmt:LongWord;Mem:TWinHandle):TWinHandle;stdcall;
+         external Dll_user32 name 'SetClipboardData';
+Function WinGetClipboardData(Fmt:LongWord):TWinHandle;stdcall;external Dll_user32 name 'GetClipboardData';
+Function WinGlobalAlloc(Flags:LongWord;Size:PtrUInt):TWinHandle;stdcall;
+         external Dll_kernel32 name 'GlobalAlloc';
+Function WinGlobalLock(Mem:TWinHandle):Pointer;stdcall;external Dll_kernel32 name 'GlobalLock';
+Function WinGlobalUnlock(Mem:TWinHandle):LongBool;stdcall;external Dll_kernel32 name 'GlobalUnlock';
+Function WinGetConsoleWindow:TWinHandle;stdcall;external Dll_kernel32 name 'GetConsoleWindow';
+Function WinGetConsoleProcessList(List:Pointer;Count:LongWord):LongWord;stdcall;
+         external Dll_kernel32 name 'GetConsoleProcessList';
+{$ENDIF}
+
+{ -------------------------------------------------------------------
+  Interface graphique : ecran, clavier, souris, presse-papiers
+  ------------------------------------------------------------------- }
+
+Const
+  { Codes de touches de type BIOS (octet fort = code de balayage) }
+ kbBack=8;
+ kbTab=9;
+ kbEnter=13;
+ kbEsc=27;
+ kbShiftTab=$0F00;
+ kbUp=$4800;
+ kbDown=$5000;
+ kbLeft=$4B00;
+ kbRight=$4D00;
+ kbHome=$4700;
+ kbEnd=$4F00;
+ kbPgUp=$4900;
+ kbPgDn=$5100;
+ kbIns=$5200;
+ kbDel=$5300;
+ kbF1=$3B00;
+ kbF2=$3C00;
+ kbF3=$3D00;
+ kbF4=$3E00;
+ kbF5=$3F00;
+ kbF6=$4000;
+ kbF7=$4100;
+ kbF8=$4200;
+ kbF9=$4300;
+ kbF10=$4400;
+ kbF11=$8500;
+ kbF12=$8600;
+ kbCtrlUp=$8D00;
+ kbCtrlDown=$9100;
+ kbCtrlLeft=$7300;
+ kbCtrlRight=$7400;
+ kbCtrlHome=$7700;
+ kbCtrlEnd=$7500;
+ kbCtrlPgUp=$8400;
+ kbCtrlPgDn=$7600;
+ kbAltX=$2D00;
+ kbClosed=$FFFF;      { Fenetre fermee }
+ ssShift=1;
+ ssCtrl=4;
+  { Evenements }
+ evNone=0;
+ evKey=1;
+ evDown=2;
+ evUp=3;
+ evMove=4;
+  { Couleurs de l'interface (palette a 16 couleurs) }
+ ucBlack=0;
+ ucBlue=1;
+ ucGreen=2;
+ ucCyan=3;
+ ucRed=4;
+ ucMagenta=5;
+ ucBrown=6;
+ ucLight=7;
+ ucDark=8;
+ ucLBlue=9;
+ ucLGreen=10;
+ ucLCyan=11;
+ ucLRed=12;
+ ucLMagenta=13;
+ ucYellow=14;
+ ucWhite=15;
+ GuRowH=14;           { Hauteur d'une ligne (menus, arbre, tableaux) }
+ GuDblMs=450;         { Delai du double clic }
+
+Type
+ TGEvent=Record
+  What:Byte;
+  Key:Word;
+  Shift:Byte;
+  X,Y:Integer;
+  Btn:Byte;           { 1 = bouton gauche, 2 = bouton droit }
+  Dbl:Boolean;
+ End;
+
+Var
+ GuW,GuH:Integer;
+ GuMX,GuMY:Integer;
+ GuBtn:Byte;
+ GuDownT:Real;
+ GuDownX,GuDownY:Integer;
+ GuDownB:Byte;
+ GuPaintLvl:Integer;
+ GuClosed:Boolean;
+ GuClip:PItem;        { Presse-papiers texte (une ligne par element) }
+ {$IFDEF PMWINGUI}
+ GuKQ:Array[0..63] of Word;
+ GuKS:Array[0..63] of Byte;
+ GuKHead,GuKTail:LongInt;
+ GuMQW,GuMQB:Array[0..63] of Byte;
+ GuMQX,GuMQY:Array[0..63] of SmallInt;
+ GuMHead,GuMTail:LongInt;
+ {$ENDIF}
+ {$IFDEF PMDOSGUI}
+ GuMouseOk:Boolean;
+ GuDosBtn:Byte;
+ {$ENDIF}
+ {$IFDEF PMPTC}
+ GuPtcBtn:Byte;
+ {$ENDIF}
+
+ { Conversion des accents : lettre suivie de ~ (aigu), ` (grave),
+   ^ (circonflexe) ou c% (cedille) vers la page de codes 437 de la
+   police de l'unite Graph. Le source reste ainsi en ASCII. }
+Function Fr(Const S:String):String;
+Var
+ I:Integer;
+ R:String;
+ C,M,T:Char;
+Begin
+ R:='';
+ I:=1;
+ While I<=Length(S)do Begin
+  C:=S[I];
+  If I<Length(S)Then M:=S[I+1]
+                Else M:=#0;
+  T:=#0;
+  Case M of
+   '~':Case C of
+    'e':T:=#130;
+    'E':T:=#144;
+    'a':T:=#160;
+    'i':T:=#161;
+    'o':T:=#162;
+    'u':T:=#163;
+   End;
+   '`':Case C of
+    'e':T:=#138;
+    'a':T:=#133;
+    'u':T:=#151;
+    'A','E':T:=C;
+   End;
+   '^':Case C of
+    'e':T:=#136;
+    'a':T:=#131;
+    'i':T:=#140;
+    'o':T:=#147;
+    'u':T:=#150;
+    'E':T:='E';
+   End;
+   '%':Case C of
+    'c':T:=#135;
+    'C':T:=#128;
+   End;
+  End;
+  If T<>#0 Then Begin
+   R:=R+T;
+   Inc(I,2);
+  End
+   Else
+  Begin
+   R:=R+C;
+   Inc(I);
+  End;
+ End;
+ Fr:=R;
+End;
+
+{ --- Primitives de dessin ------------------------------------------- }
+
+Procedure GuBegin;
+{$IFDEF PMDOSGUI}
+Var
+ R:Registers;
+{$ENDIF}
+Begin
+ Inc(GuPaintLvl);
+ {$IFDEF PMDOSGUI}
+ If(GuPaintLvl=1)and GuMouseOk Then Begin
+  R.AX:=2;
+  Intr($33,R);
+ End;
+ {$ENDIF}
+End;
+
+Procedure GuEnd;
+{$IFDEF PMDOSGUI}
+Var
+ R:Registers;
+{$ENDIF}
+Begin
+ If GuPaintLvl>0 Then Dec(GuPaintLvl);
+ If GuPaintLvl=0 Then Begin
+  {$IFDEF PMDOSGUI}
+  If GuMouseOk Then Begin
+   R.AX:=1;
+   Intr($33,R);
+  End;
+  {$ENDIF}
+  {$IFDEF PMWINGUI}
+  WinInvalidateRect(GraphWindow,NIL,False);
+  {$ENDIF}
+ End;
+End;
+
+Procedure GuBar(X1,Y1,X2,Y2:Integer;C:Byte);
+Begin
+ If(X2<X1)or(Y2<Y1)Then Exit;
+ SetFillStyle(SolidFill,C);
+ Bar(X1,Y1,X2,Y2);
+End;
+
+Procedure GuRect(X1,Y1,X2,Y2:Integer;C:Byte);
+Begin
+ SetColor(C);
+ Rectangle(X1,Y1,X2,Y2);
+End;
+
+Procedure GuLine(X1,Y1,X2,Y2:Integer;C:Byte);
+Begin
+ SetColor(C);
+ Line(X1,Y1,X2,Y2);
+End;
+
+Procedure GuText(X,Y:Integer;Const S:String;C:Byte);
+Begin
+ SetColor(C);
+ OutTextXY(X,Y,S);
+End;
+
+ { Tronque une chaine pour qu'elle tienne dans W pixels }
+Function GuFit(Const S:String;W:Integer):String;
+Var
+ N:Integer;
+Begin
+ N:=W div 8;
+ If N<=0 Then GuFit:='' Else
+ If Length(S)<=N Then GuFit:=S Else
+ If N<=2 Then GuFit:=Copy(S,1,N)
+         Else GuFit:=Copy(S,1,N-1)+#175;
+End;
+
+Procedure GuTextFit(X,Y,W:Integer;Const S:String;C:Byte);
+Begin
+ GuText(X,Y,GuFit(S,W),C);
+End;
+
+ { Relief : Up = en saillie, sinon en creux }
+Procedure GuBevel(X1,Y1,X2,Y2:Integer;Up:Boolean);
+Var
+ A,B:Byte;
+Begin
+ If Up Then Begin
+  A:=ucWhite;
+  B:=ucDark;
+ End
+  Else
+ Begin
+  A:=ucDark;
+  B:=ucWhite;
+ End;
+ GuLine(X1,Y1,X2,Y1,A);
+ GuLine(X1,Y1,X1,Y2,A);
+ GuLine(X2,Y1,X2,Y2,B);
+ GuLine(X1,Y2,X2,Y2,B);
+End;
+
+Procedure GuButton(X1,Y1,X2,Y2:Integer;Const Caption:String;Pressed,Enabled:Boolean);
+Var
+ C:Byte;
+ TX,TY:Integer;
+Begin
+ GuBar(X1,Y1,X2,Y2,ucLight);
+ GuRect(X1,Y1,X2,Y2,ucDark);
+ GuBevel(X1+1,Y1+1,X2-1,Y2-1,Not Pressed);
+ If Enabled Then C:=ucBlack
+            Else C:=ucDark;
+ TX:=(X1+X2)div 2-Length(Caption)*4;
+ TY:=(Y1+Y2)div 2-3;
+ If Pressed Then Begin
+  Inc(TX);
+  Inc(TY);
+ End;
+ If Not Enabled Then GuText(TX+1,TY+1,Caption,ucWhite);
+ GuText(TX,TY,Caption,C);
+End;
+
+ { Zone de saisie en creux }
+Procedure GuField(X1,Y1,X2,Y2:Integer;Bg:Byte);
+Begin
+ GuBar(X1,Y1,X2,Y2,Bg);
+ GuBevel(X1-1,Y1-1,X2+1,Y2+1,False);
+End;
+
+Procedure GuCheckBox(X,Y:Integer;Checked,Enabled:Boolean);
+Var
+ C:Byte;
+Begin
+ If Enabled Then GuField(X,Y,X+9,Y+9,ucWhite)
+            Else GuField(X,Y,X+9,Y+9,ucLight);
+ If Checked Then Begin
+  If Enabled Then C:=ucBlack
+             Else C:=ucDark;
+  GuLine(X+2,Y+4,X+4,Y+7,C);
+  GuLine(X+2,Y+5,X+4,Y+8,C);
+  GuLine(X+4,Y+7,X+8,Y+2,C);
+  GuLine(X+4,Y+8,X+8,Y+3,C);
+ End;
+End;
+
+ { Petit triangle : Dir 0 = bas, 1 = haut, 2 = droite, 3 = gauche }
+Procedure GuArrow(CX,CY:Integer;Dir:Byte;C:Byte);
+Var
+ I:Integer;
+Begin
+ For I:=0 to 3 do Case Dir of
+  0:GuLine(CX-3+I,CY-1+I,CX+3-I,CY-1+I,C);
+  1:GuLine(CX-3+I,CY+2-I,CX+3-I,CY+2-I,C);
+  2:GuLine(CX-1+I,CY-3+I,CX-1+I,CY+3-I,C);
+  3:GuLine(CX+2-I,CY-3+I,CX+2-I,CY+3-I,C);
+ End;
+End;
+
+ { Barre de defilement verticale }
+Procedure GuScrollBar(X1,Y1,X2,Y2:Integer;Pos,Page,Total:LongInt);
+Var
+ H,T1,T2:LongInt;
+Begin
+ GuBar(X1,Y1,X2,Y2,ucLight);
+ GuButton(X1,Y1,X2,Y1+X2-X1,'',False,True);
+ GuArrow((X1+X2)div 2,Y1+(X2-X1)div 2,1,ucBlack);
+ GuButton(X1,Y2-(X2-X1),X2,Y2,'',False,True);
+ GuArrow((X1+X2)div 2,Y2-(X2-X1)div 2,0,ucBlack);
+ H:=(Y2-Y1)-2*(X2-X1)-2;
+ If(Total>Page)and(H>8)Then Begin
+  T1:=Y1+(X2-X1)+1+H*Pos div Total;
+  T2:=T1+MaxL(8,H*Page div Total);
+  If T2>Y2-(X2-X1)-1 Then T2:=Y2-(X2-X1)-1;
+  GuButton(X1,T1,X2,T2,'',False,True);
+ End;
+End;
+
+ { Zone touchee dans une barre de defilement : 1 = fleche haut,
+   2 = page precedente, 3 = curseur, 4 = page suivante, 5 = fleche bas }
+Function GuScrollHit(X1,Y1,X2,Y2,Y:Integer;Pos,Page,Total:LongInt):Integer;
+Var
+ H,T1,T2:LongInt;
+Begin
+ If Y<=Y1+(X2-X1)Then GuScrollHit:=1 Else
+ If Y>=Y2-(X2-X1)Then GuScrollHit:=5
+  Else
+ Begin
+  H:=(Y2-Y1)-2*(X2-X1)-2;
+  If(Total<=Page)or(H<=8)Then Begin
+   GuScrollHit:=0;
+   Exit;
+  End;
+  T1:=Y1+(X2-X1)+1+H*Pos div Total;
+  T2:=T1+MaxL(8,H*Page div Total);
+  If Y<T1 Then GuScrollHit:=2 Else
+  If Y>T2 Then GuScrollHit:=4
+          Else GuScrollHit:=3;
+ End;
+End;
+
+ { Position de defilement correspondant a l'ordonnee Y du curseur }
+Function GuScrollPos(Y1,Y2,BW,Y:Integer;Page,Total:LongInt):LongInt;
+Var
+ H,P:LongInt;
+Begin
+ H:=(Y2-Y1)-2*BW-2;
+ If H<=0 Then P:=0
+         Else P:=LongInt(Y-Y1-BW)*Total div H-Page div 2;
+ If P>Total-Page Then P:=Total-Page;
+ If P<0 Then P:=0;
+ GuScrollPos:=P;
+End;
+
+Function GuIn(X,Y,X1,Y1,X2,Y2:Integer):Boolean;
+Begin
+ GuIn:=(X>=X1)and(X<=X2)and(Y>=Y1)and(Y<=Y2);
+End;
+
+{ --- Clavier et souris ---------------------------------------------- }
+
+{$IFDEF PMWINGUI}
+ { Crochets de l'unite Graph (appeles dans le fil de la fenetre) }
+Function GuWinKey(Wnd:TWinHandle;Msg:LongWord;WP:PtrUInt;LP:PtrInt):PtrInt;stdcall;
+Var
+ K:Word;
+ Sh:Byte;
+Begin
+ GuWinKey:=0;
+ K:=0;
+ Sh:=0;
+ If WinGetKeyState(VK_SHIFT_)<0 Then Sh:=ssShift;
+ If WinGetKeyState(VK_CONTROL_)<0 Then Sh:=Sh or ssCtrl;
+ If Msg=WM_CHAR_ Then Begin
+  K:=WP and $FF;
+  If(K=9)and((Sh and ssShift)<>0)Then K:=kbShiftTab;
+ End
+  Else
+ If Msg=WM_KEYDOWN_ Then Begin
+  Case WP of
+   $21:K:=kbPgUp;
+   $22:K:=kbPgDn;
+   $23:K:=kbEnd;
+   $24:K:=kbHome;
+   $25:K:=kbLeft;
+   $26:K:=kbUp;
+   $27:K:=kbRight;
+   $28:K:=kbDown;
+   $2D:K:=kbIns;
+   $2E:K:=kbDel;
+   $70..$79:K:=($3B+WP-$70)shl 8;
+   $7A:K:=kbF11;
+   $7B:K:=kbF12;
+  End;
+  If(Sh and ssCtrl)<>0 Then Case K of
+   kbUp:K:=kbCtrlUp;
+   kbDown:K:=kbCtrlDown;
+   kbLeft:K:=kbCtrlLeft;
+   kbRight:K:=kbCtrlRight;
+   kbHome:K:=kbCtrlHome;
+   kbEnd:K:=kbCtrlEnd;
+   kbPgUp:K:=kbCtrlPgUp;
+   kbPgDn:K:=kbCtrlPgDn;
+  End;
+ End;
+ If(K<>0)and(((GuKHead+1)and 63)<>GuKTail)Then Begin
+  GuKQ[GuKHead]:=K;
+  GuKS[GuKHead]:=Sh;
+  GuKHead:=(GuKHead+1)and 63;
+ End;
+End;
+
+Function GuWinMouse(Wnd:TWinHandle;Msg:LongWord;WP:PtrUInt;LP:PtrInt):PtrInt;stdcall;
+Var
+ W,B:Byte;
+Begin
+ GuWinMouse:=0;
+ W:=0;
+ B:=0;
+ Case Msg of
+  WM_LBUTTONDOWN_,WM_LBUTTONDBLCLK_:Begin
+   W:=evDown;
+   B:=1;
+  End;
+  WM_RBUTTONDOWN_,WM_RBUTTONDBLCLK_:Begin
+   W:=evDown;
+   B:=2;
+  End;
+  WM_LBUTTONUP_:Begin
+   W:=evUp;
+   B:=1;
+  End;
+  WM_RBUTTONUP_:Begin
+   W:=evUp;
+   B:=2;
+  End;
+ End;
+ If(W<>0)and(((GuMHead+1)and 63)<>GuMTail)Then Begin
+  GuMQW[GuMHead]:=W;
+  GuMQB[GuMHead]:=B;
+  GuMQX[GuMHead]:=SmallInt(LP and $FFFF);
+  GuMQY[GuMHead]:=SmallInt((LP shr 16)and $FFFF);
+  GuMHead:=(GuMHead+1)and 63;
+ End;
+End;
+{$ENDIF}
+
+Function GuShiftNow:Byte;
+Var
+ Sh:Byte;
+ {$IFDEF PMDOSGUI}
+ R:Registers;
+ {$ENDIF}
+Begin
+ Sh:=0;
+ {$IFDEF PMWINGUI}
+ If WinGetAsyncKeyState(VK_SHIFT_)<0 Then Sh:=ssShift;
+ If WinGetAsyncKeyState(VK_CONTROL_)<0 Then Sh:=Sh or ssCtrl;
+ {$ENDIF}
+ {$IFDEF PMDOSGUI}
+ R.AH:=2;
+ Intr($16,R);
+ If(R.AL and 3)<>0 Then Sh:=ssShift;
+ If(R.AL and 4)<>0 Then Sh:=Sh or ssCtrl;
+ {$ENDIF}
+ GuShiftNow:=Sh;
+End;
+
+ { Lecture non bloquante d'un evenement brut }
+Function GuPollRaw(Var E:TGEvent):Boolean;
+Var
+ X,Y:Integer;
+ B:Byte;
+ {$IFDEF PMWINGUI}
+ P:TWinPoint;
+ {$ENDIF}
+ {$IFDEF PMDOSGUI}
+ R:Registers;
+ K:Word;
+ {$ENDIF}
+ {$IFDEF PMPTC}
+ LX,LY,LB:LongInt;
+ C:Char;
+ {$ENDIF}
+Begin
+ GuPollRaw:=True;
+ FillChar(E,SizeOf(E),0);
+ E.X:=GuMX;
+ E.Y:=GuMY;
+ {$IFDEF PMWINGUI}
+ If GuKTail<>GuKHead Then Begin
+  E.What:=evKey;
+  E.Key:=GuKQ[GuKTail];
+  E.Shift:=GuKS[GuKTail];
+  GuKTail:=(GuKTail+1)and 63;
+  Exit;
+ End;
+ While GuMTail<>GuMHead do Begin
+  E.What:=GuMQW[GuMTail];
+  E.Btn:=GuMQB[GuMTail];
+  E.X:=GuMQX[GuMTail];
+  E.Y:=GuMQY[GuMTail];
+  GuMTail:=(GuMTail+1)and 63;
+  If(E.What=evUp)and((GuBtn and E.Btn)=0)Then Continue;
+  If E.What=evDown Then GuBtn:=GuBtn or E.Btn
+                   Else GuBtn:=GuBtn and Not E.Btn;
+  GuMX:=E.X;
+  GuMY:=E.Y;
+  E.Shift:=GuShiftNow;
+  Exit;
+ End;
+ If((GuBtn and 1)<>0)and(WinGetAsyncKeyState(VK_LBUTTON_)>=0)and
+   (WinGetAsyncKeyState(2)>=0)Then Begin
+  E.What:=evUp;
+  E.Btn:=1;
+  GuBtn:=GuBtn and Not 1;
+  Exit;
+ End;
+ If Not WinIsWindow(GraphWindow)Then Begin
+  GuClosed:=True;
+  E.What:=evKey;
+  E.Key:=kbClosed;
+  Exit;
+ End;
+ If WinGetCursorPos(P)Then Begin
+  WinScreenToClient(GraphWindow,P);
+  X:=P.X;
+  Y:=P.Y;
+  If(X<>GuMX)or(Y<>GuMY)Then Begin
+   GuMX:=X;
+   GuMY:=Y;
+   E.What:=evMove;
+   E.X:=X;
+   E.Y:=Y;
+   Exit;
+  End;
+ End;
+ {$ENDIF}
+ {$IFDEF PMDOSGUI}
+ R.AH:=$11;
+ Intr($16,R);
+ If(R.Flags and FZero)=0 Then Begin
+  R.AH:=$10;
+  Intr($16,R);
+  K:=R.AX;
+  If(Lo(K)<>0)and(Lo(K)<>$E0)Then K:=Lo(K)
+                             Else K:=K and $FF00;
+  E.What:=evKey;
+  E.Key:=K;
+  E.Shift:=GuShiftNow;
+  Exit;
+ End;
+ If GuMouseOk Then Begin
+  R.AX:=3;
+  Intr($33,R);
+  X:=R.CX;
+  Y:=R.DX;
+  B:=R.BL and 3;
+  If B<>GuDosBtn Then Begin
+   If((B and 1)<>0)<>((GuDosBtn and 1)<>0)Then E.Btn:=1
+                                          Else E.Btn:=2;
+   If(B and E.Btn)<>0 Then E.What:=evDown
+                      Else E.What:=evUp;
+   GuDosBtn:=GuDosBtn xor E.Btn;
+   GuBtn:=GuDosBtn;
+   GuMX:=X;
+   GuMY:=Y;
+   E.X:=X;
+   E.Y:=Y;
+   E.Shift:=GuShiftNow;
+   Exit;
+  End;
+  If(X<>GuMX)or(Y<>GuMY)Then Begin
+   GuMX:=X;
+   GuMY:=Y;
+   E.What:=evMove;
+   E.X:=X;
+   E.Y:=Y;
+   Exit;
+  End;
+ End;
+ {$ENDIF}
+ {$IFDEF PMPTC}
+ If KeyPressed Then Begin
+  C:=ReadKey;
+  If C=#0 Then E.Key:=Ord(ReadKey)shl 8
+          Else E.Key:=Ord(C);
+  E.What:=evKey;
+  Exit;
+ End;
+ GetMouseState(LX,LY,LB);
+ X:=LX;
+ Y:=LY;
+ B:=LB and 3;
+ If B<>GuPtcBtn Then Begin
+  If((B and 1)<>0)<>((GuPtcBtn and 1)<>0)Then E.Btn:=1
+                                         Else E.Btn:=2;
+  If(B and E.Btn)<>0 Then E.What:=evDown
+                     Else E.What:=evUp;
+  GuPtcBtn:=GuPtcBtn xor E.Btn;
+  GuBtn:=GuPtcBtn;
+  GuMX:=X;
+  GuMY:=Y;
+  E.X:=X;
+  E.Y:=Y;
+  Exit;
+ End;
+ If(X<>GuMX)or(Y<>GuMY)Then Begin
+  GuMX:=X;
+  GuMY:=Y;
+  E.What:=evMove;
+  E.X:=X;
+  E.Y:=Y;
+  Exit;
+ End;
+ {$ENDIF}
+ GuPollRaw:=False;
+End;
+
+ { Lecture non bloquante avec detection du double clic }
+Function GuPoll(Var E:TGEvent):Boolean;
+Begin
+ If Not GuPollRaw(E)Then Begin
+  GuPoll:=False;
+  Exit;
+ End;
+ GuPoll:=True;
+ If E.What=evDown Then Begin
+  If(E.Btn=GuDownB)and(NowMs-GuDownT<GuDblMs)and(Abs(E.X-GuDownX)<5)and(Abs(E.Y-GuDownY)<5)Then Begin
+   E.Dbl:=True;
+   GuDownT:=-1E9;
+  End
+   Else
+  Begin
+   GuDownT:=NowMs;
+   GuDownX:=E.X;
+   GuDownY:=E.Y;
+   GuDownB:=E.Btn;
+  End;
+ End;
+End;
+
+ { Attente bloquante d'un evenement }
+Procedure GuWait(Var E:TGEvent);
+Begin
+ While Not GuPoll(E)do SleepMs(10);
+End;
+
+{ --- Presse-papiers texte ------------------------------------------- }
+
+Procedure ClipSetLines(L:PItem);
+{$IFDEF PMWINGUI}
+Var
+ P:PItem;
+ N,I:LongInt;
+ H:TWinHandle;
+ Q:PChar;
+ S:String;
+{$ENDIF}
+Begin
+ If L<>GuClip Then Begin
+  FreeItems(GuClip);
+  While L<>NIL do Begin
+   AddItem(GuClip,0,PS(L^.A),'','','',0);
+   L:=L^.Next;
+  End;
+ End;
+ {$IFDEF PMWINGUI}
+ N:=1;
+ P:=GuClip;
+ While P<>NIL do Begin
+  Inc(N,Length(PS(P^.A))+2);
+  P:=P^.Next;
+ End;
+ If WinOpenClipboard(0)Then Begin
+  WinEmptyClipboard;
+  H:=WinGlobalAlloc(GMEM_MOVEABLE_,N);
+  If H<>0 Then Begin
+   Q:=WinGlobalLock(H);
+   P:=GuClip;
+   While P<>NIL do Begin
+    S:=PS(P^.A);
+    For I:=1 to Length(S)do Begin
+     Q^:=S[I];
+     Inc(Q);
+    End;
+    If P^.Next<>NIL Then Begin
+     Q^:=#13;
+     Inc(Q);
+     Q^:=#10;
+     Inc(Q);
+    End;
+    P:=P^.Next;
+   End;
+   Q^:=#0;
+   WinGlobalUnlock(H);
+   WinSetClipboardData(CF_TEXT_,H);
+  End;
+  WinCloseClipboard;
+ End;
+ {$ENDIF}
+End;
+
+Procedure ClipSetStr(Const S:String);
+Var
+ L:PItem;
+Begin
+ L:=NIL;
+ AddItem(L,0,S,'','','',0);
+ ClipSetLines(L);
+ FreeItems(L);
+End;
+
+ { Relit le presse-papiers du systeme (Windows) }
+Procedure ClipRefresh;
+{$IFDEF PMWINGUI}
+Var
+ H:TWinHandle;
+ Q:PChar;
+ S:String;
+{$ENDIF}
+Begin
+ {$IFDEF PMWINGUI}
+ If WinOpenClipboard(0)Then Begin
+  H:=WinGetClipboardData(CF_TEXT_);
+  If H<>0 Then Begin
+   Q:=WinGlobalLock(H);
+   If Q<>NIL Then Begin
+    FreeItems(GuClip);
+    S:='';
+    While Q^<>#0 do Begin
+     If Q^=#10 Then Begin
+      AddItem(GuClip,0,S,'','','',0);
+      S:='';
+     End
+      Else
+     If(Q^<>#13)and(Length(S)<255)Then Begin
+      If Q^=#9 Then S:=S+' '
+               Else S:=S+Q^;
+     End;
+     Inc(Q);
+    End;
+    If S<>''Then AddItem(GuClip,0,S,'','','',0);
+    WinGlobalUnlock(H);
+   End;
+  End;
+  WinCloseClipboard;
+ End;
+ {$ENDIF}
+End;
+
+Function ClipStr:String;
+Begin
+ ClipRefresh;
+ If GuClip=NIL Then ClipStr:=''
+               Else ClipStr:=PS(GuClip^.A);
+End;
+
+{ --- Ouverture et fermeture du mode graphique ---------------------- }
+
+Function GuOpen:Boolean;
+Var
+ Gd,Gm:Integer;
+ Path:String;
+ {$IFDEF PMDOSGUI}
+ R:Registers;
+ I:Integer;
+ {$ENDIF}
+Begin
+ GuOpen:=False;
+ Path:='';
+ {$IFDEF PMWINGUI}
+ Gd:=VESA;
+ Gm:=mMaximizedWindow16;
+ WindowTitle:='PMETER - Tests de charge';
+ {$ENDIF}
+ {$IFDEF PMPTC}
+ Gd:=VESA;
+ If GetEnv('PMETER_VGA')<>''Then Gm:=m640x480x16
+                            Else Gm:=m800x600x16;
+ {$ENDIF}
+ {$IFDEF PMDOSGUI}
+ Gd:=VGA;
+ Gm:=VGAHi;
+ Path:=ParamStr(0);
+ I:=Length(Path);
+ While(I>0)and Not(Path[I]in['\',':'])do Dec(I);
+ Path:=Copy(Path,1,I);
+ {$ENDIF}
+ InitGraph(Gd,Gm,Path);
+ If GraphResult<>grOk Then Begin
+  Gd:=Detect;
+  InitGraph(Gd,Gm,Path);
+  If GraphResult<>grOk Then Exit;
+ End;
+ GuW:=GetMaxX+1;
+ GuH:=GetMaxY+1;
+ SetTextStyle(DefaultFont,HorizDir,1);
+ SetTextJustify(LeftText,TopText);
+ SetLineStyle(SolidLn,0,NormWidth);
+ GuPaintLvl:=0;
+ GuBtn:=0;
+ GuDownT:=-1E9;
+ GuDownB:=0;
+ GuMX:=-1;
+ GuMY:=-1;
+ GuClosed:=False;
+ {$IFDEF PMWINGUI}
+ GuKHead:=0;
+ GuKTail:=0;
+ GuMHead:=0;
+ GuMTail:=0;
+ DrawToScreen:=False;
+ Pointer(CharMessageHandler):=@GuWinKey;
+ Pointer(MouseMessageHandler):=@GuWinMouse;
+ {$ENDIF}
+ {$IFDEF PMDOSGUI}
+ R.AX:=0;
+ Intr($33,R);
+ GuMouseOk:=R.AX=$FFFF;
+ GuDosBtn:=0;
+ If GuMouseOk Then Begin
+  R.AX:=7;
+  R.CX:=0;
+  R.DX:=GuW-1;
+  Intr($33,R);
+  R.AX:=8;
+  R.CX:=0;
+  R.DX:=GuH-1;
+  Intr($33,R);
+  R.AX:=1;
+  Intr($33,R);
+ End;
+ {$ENDIF}
+ {$IFDEF PMPTC}
+ InitMouse;
+ GuPtcBtn:=0;
+ {$ENDIF}
+ GuOpen:=True;
+End;
+
+Procedure GuCloseGraph;
+{$IFDEF PMDOSGUI}
+Var
+ R:Registers;
+{$ENDIF}
+Begin
+ {$IFDEF PMDOSGUI}
+ If GuMouseOk Then Begin
+  R.AX:=2;
+  Intr($33,R);
+ End;
+ {$ENDIF}
+ {$IFDEF PMWINGUI}
+ CharMessageHandler:=NIL;
+ MouseMessageHandler:=NIL;
+ {$ENDIF}
+ CloseGraph;
+End;
+
+{ -------------------------------------------------------------------
+  Interface graphique : arbre du plan de test (modele d'edition)
+  Chaque noeud correspond a un element de JMeter et conserve ses
+  proprietes sous la forme de paires CLE=valeur du format PMT. Le
+  plan execute est produit en ecrivant l'arbre au format PMT, puis
+  en le relisant avec LoadPlanPMT.
+  ------------------------------------------------------------------- }
+
+Const
+ nkPlan=1;
+ nkGroup=2;
+ nkHttp=10;
+ nkTcp=11;
+ nkFile=12;
+ nkExec=13;
+ nkDns=14;
+ nkPause=15;
+ nkTx=20;
+ nkOnce=21;
+ nkIf=22;
+ nkLoop=23;
+ nkWhile=24;
+ nkSimple=25;
+ nkHeaders=30;
+ nkCookies=31;
+ nkDefaults=32;
+ nkVars=33;
+ nkCsv=34;
+ nkTimer=40;
+ nkTput=41;
+ nkAssert=50;
+ nkExtract=51;
+ nkListener=60;
+ nkDialog=99;
+
+ MaxTpl=39;
+ TplKind:Array[1..MaxTpl] of Byte=(
+  nkGroup,nkHttp,nkTcp,nkDns,nkFile,nkExec,nkPause,
+  nkTx,nkSimple,nkLoop,nkIf,nkWhile,nkOnce,
+  nkHeaders,nkCookies,nkDefaults,nkVars,nkCsv,
+  nkTimer,nkTimer,nkTimer,nkTput,
+  nkAssert,nkAssert,nkAssert,nkAssert,nkAssert,nkAssert,nkAssert,
+  nkExtract,nkExtract,nkExtract,nkExtract,
+  nkListener,nkListener,nkListener,nkListener,nkListener,nkListener);
+ TplText:Array[1..MaxTpl] of String[44]=(
+  'Groupe d''unite~s (Thread Group)','Reque^te HTTP','Reque^te TCP','Re~solution DNS',
+  'Acce`s fichier','Exe~cution de programme','Pause (Flow Control Action)',
+  'Contro^leur de transaction','Contro^leur simple','Contro^leur de boucle',
+  'Contro^leur Si (If)','Contro^leur Tant que (While)','Contro^leur Une seule fois',
+  'Gestionnaire d''en-te^tes HTTP','Gestionnaire de te~moins (cookies)',
+  'Valeurs HTTP par de~faut','Variables de~finies par l''utilisateur','Source de donne~es CSV',
+  'Minuterie constante','Minuterie ale~atoire uniforme','Minuterie ale~atoire gaussienne',
+  'Minuterie de de~bit constant',
+  'Assertion de re~ponse (contient)','Assertion de re~ponse (ne contient pas)',
+  'Assertion de re~ponse (e~gale)','Assertion de code de re~ponse','Assertion d''en-te^te',
+  'Assertion de dure~e','Assertion de taille',
+  'Extracteur par bornes','Extracteur d''expression re~gulie`re','Extracteur JSON',
+  'Extracteur d''en-te^te',
+  'Rapport de synthe`se','Rapport agre~ge~','Arbre de re~sultats','Graphique de re~sultats',
+  'E~criture des re~sultats (JTL)','Tableau de bord HTML');
+ TplProps:Array[1..MaxTpl] of String[90]=(
+  'NAME=Groupe d''unites|THREADS=1|RAMPUP=1|LOOPS=1',
+  'NAME=Requete HTTP|METHOD=GET|URL=http://localhost/',
+  'NAME=Requete TCP|HOST=localhost:80|SEND=GET / HTTP/1.0\r\n\r\n',
+  'NAME=Resolution DNS|HOST=localhost',
+  'NAME=Fichier|PATH=donnees.txt|MODE=READ',
+  'NAME=Execution|PROGRAM=|EXITCODE=0',
+  'NAME=Pause|DURATION=1000',
+  'NAME=Transaction','NAME=Controleur simple','NAME=Controleur de boucle|COUNT=2',
+  'NAME=Controleur Si|CONDITION=${variable}==valeur',
+  'NAME=Controleur Tant que|CONDITION=${continuer}!=non',
+  'NAME=Une seule fois',
+  'HEADER=Accept: */*','',
+  'BASEURL=http://localhost|TIMEOUT=30000|CONNECTTIMEOUT=10000',
+  'VAR=hote=localhost',
+  'FILE=donnees.csv|VARS=utilisateur,motdepasse|DELIMITER=,|RECYCLE=true|STOPTHREAD=false',
+  'TIMER=CONSTANT|TIMERDELAY=300|TIMERRANGE=0',
+  'TIMER=UNIFORM|TIMERDELAY=100|TIMERRANGE=500',
+  'TIMER=GAUSSIAN|TIMERDELAY=300|TIMERRANGE=100',
+  'THROUGHPUT=60',
+  'TYPE=CONTAINS|VALUE=texte','TYPE=NOTCONTAINS|VALUE=erreur','TYPE=EQUALS|VALUE=OK',
+  'TYPE=CODE|VALUE=200','TYPE=HEADER|VALUE=Content-Type','TYPE=DURATION|VALUE=1000',
+  'TYPE=MINSIZE|VALUE=100',
+  'TYPE=BOUNDARY|VAR=titre|LEFT=<title>|RIGHT=</title>|MATCH=1',
+  'TYPE=REGEX|VAR=valeur|REGEX=name="(.+?)"|MATCH=1',
+  'TYPE=JSON|VAR=jeton|PATH=$.token',
+  'TYPE=HEADER|VAR=session|HEADER=Set-Cookie',
+  'NAME=Rapport de synthese|TYPE=SUMMARY','NAME=Rapport agrege|TYPE=AGGREGATE',
+  'NAME=Arbre de resultats|TYPE=TREE','NAME=Graphique de resultats|TYPE=GRAPH',
+  'NAME=Ecriture des resultats|TYPE=WRITER|FILE=resultats.jtl',
+  'NAME=Tableau de bord HTML|TYPE=HTML|FILE=rapport.html');
+
+Type
+ PGNode=^TGNode;
+ TGNode=Record
+  Kind:Byte;
+  Off:Boolean;       { Element desactive }
+  Open:Boolean;      { Deplie dans l'arbre }
+  Mark:Boolean;      { Trouve par la recherche }
+  Props:PItem;       { A = cle, B = valeur, Off = ligne desactivee }
+  Parent,First,Next:PGNode;
+ End;
+
+Var
+ GRoot:PGNode;
+
+Function GIsSampler(K:Byte):Boolean;
+Begin
+ GIsSampler:=(K>=nkHttp)and(K<=nkPause);
+End;
+
+Function GIsCtl(K:Byte):Boolean;
+Begin
+ GIsCtl:=(K>=nkTx)and(K<=nkSimple);
+End;
+
+Function GIsStep(K:Byte):Boolean;
+Begin
+ GIsStep:=GIsSampler(K)or GIsCtl(K);
+End;
+
+Function GIsItem(K:Byte):Boolean;
+Begin
+ GIsItem:=K in[nkHeaders,nkCookies,nkDefaults,nkVars,nkTimer,nkTput,nkAssert,nkExtract];
+End;
+
+Function GNew(Kind:Byte):PGNode;
+Var
+ N:PGNode;
+Begin
+ New(N);
+ N^.Kind:=Kind;
+ N^.Off:=False;
+ N^.Open:=Kind in[nkPlan,nkGroup];
+ N^.Mark:=False;
+ N^.Props:=NIL;
+ N^.Parent:=NIL;
+ N^.First:=NIL;
+ N^.Next:=NIL;
+ GNew:=N;
+End;
+
+Procedure GFree(Var N:PGNode);
+Var
+ C,D:PGNode;
+Begin
+ If N=NIL Then Exit;
+ C:=N^.First;
+ While C<>NIL do Begin
+  D:=C^.Next;
+  GFree(C);
+  C:=D;
+ End;
+ FreeItems(N^.Props);
+ Dispose(N);
+ N:=NIL;
+End;
+
+Function GFindProp(N:PGNode;Const Key:String):PItem;
+Var
+ P:PItem;
+Begin
+ GFindProp:=NIL;
+ If N=NIL Then Exit;
+ P:=N^.Props;
+ While P<>NIL do Begin
+  If PS(P^.A)=Key Then Begin
+   GFindProp:=P;
+   Exit;
+  End;
+  P:=P^.Next;
+ End;
+End;
+
+Function GGet(N:PGNode;Const Key:String):String;
+Var
+ P:PItem;
+Begin
+ P:=GFindProp(N,Key);
+ If P=NIL Then GGet:=''
+          Else GGet:=PS(P^.B);
+End;
+
+Function GHas(N:PGNode;Const Key:String):Boolean;
+Begin
+ GHas:=GFindProp(N,Key)<>NIL;
+End;
+
+Procedure GAddProp(N:PGNode;Const Key,Value:String;Off:Boolean);
+Begin
+ AddItem(N^.Props,0,Key,Value,'','',0);
+ LastItem^.Off:=Off;
+End;
+
+Procedure GSet(N:PGNode;Const Key,Value:String);
+Var
+ P:PItem;
+Begin
+ P:=GFindProp(N,Key);
+ If P=NIL Then GAddProp(N,Key,Value,False)
+          Else SetPStr(P^.B,Value);
+End;
+
+Procedure GDelKey(N:PGNode;Const Key:String);
+Var
+ P,Q,Prev:PItem;
+Begin
+ Prev:=NIL;
+ P:=N^.Props;
+ While P<>NIL do Begin
+  Q:=P^.Next;
+  If PS(P^.A)=Key Then Begin
+   If Prev=NIL Then N^.Props:=Q
+               Else Prev^.Next:=Q;
+   P^.Next:=NIL;
+   FreeItems(P);
+  End
+   Else
+  Prev:=P;
+  P:=Q;
+ End;
+End;
+
+Function GCountKey(N:PGNode;Const Key:String):Integer;
+Var
+ P:PItem;
+ C:Integer;
+Begin
+ C:=0;
+ P:=N^.Props;
+ While P<>NIL do Begin
+  If PS(P^.A)=Key Then Inc(C);
+  P:=P^.Next;
+ End;
+ GCountKey:=C;
+End;
+
+ { Proprietes sous la forme CLE=valeur|CLE=valeur }
+Procedure GSetProps(N:PGNode;Const S:String);
+Var
+ I:Integer;
+ T,K,V:String;
+Begin
+ I:=1;
+ While I<=FieldCount(S,'|')do Begin
+  T:=FieldOf(S,'|',I);
+  If SplitAt(T,'=',K,V)Then Begin
+   If K='VAR'Then GAddProp(N,K,V,False)
+             Else GSet(N,K,V);
+  End
+   Else
+  If T<>''Then GSet(N,T,'');
+  Inc(I);
+ End;
+End;
+
+Function GLastChild(P:PGNode):PGNode;
+Var
+ C:PGNode;
+Begin
+ C:=P^.First;
+ If C<>NIL Then While C^.Next<>NIL do C:=C^.Next;
+ GLastChild:=C;
+End;
+
+Function GPrev(N:PGNode):PGNode;
+Var
+ C:PGNode;
+Begin
+ GPrev:=NIL;
+ If(N=NIL)or(N^.Parent=NIL)Then Exit;
+ C:=N^.Parent^.First;
+ If C=N Then Exit;
+ While(C<>NIL)and(C^.Next<>N)do C:=C^.Next;
+ GPrev:=C;
+End;
+
+Procedure GAppend(P,C:PGNode);
+Var
+ L:PGNode;
+Begin
+ C^.Parent:=P;
+ C^.Next:=NIL;
+ L:=GLastChild(P);
+ If L=NIL Then P^.First:=C
+          Else L^.Next:=C;
+End;
+
+Procedure GInsertAfter(Ref,C:PGNode);
+Begin
+ C^.Parent:=Ref^.Parent;
+ C^.Next:=Ref^.Next;
+ Ref^.Next:=C;
+End;
+
+Procedure GInsertBefore(Ref,C:PGNode);
+Var
+ P:PGNode;
+Begin
+ P:=GPrev(Ref);
+ C^.Parent:=Ref^.Parent;
+ C^.Next:=Ref;
+ If P=NIL Then Ref^.Parent^.First:=C
+          Else P^.Next:=C;
+End;
+
+Procedure GUnlink(N:PGNode);
+Var
+ P:PGNode;
+Begin
+ If N^.Parent=NIL Then Exit;
+ P:=GPrev(N);
+ If P=NIL Then N^.Parent^.First:=N^.Next
+          Else P^.Next:=N^.Next;
+ N^.Next:=NIL;
+ N^.Parent:=NIL;
+End;
+
+Function GClone(N:PGNode):PGNode;
+Var
+ R,C:PGNode;
+ P:PItem;
+Begin
+ R:=GNew(N^.Kind);
+ R^.Off:=N^.Off;
+ R^.Open:=N^.Open;
+ P:=N^.Props;
+ While P<>NIL do Begin
+  GAddProp(R,PS(P^.A),PS(P^.B),P^.Off);
+  P:=P^.Next;
+ End;
+ C:=N^.First;
+ While C<>NIL do Begin
+  GAppend(R,GClone(C));
+  C:=C^.Next;
+ End;
+ GClone:=R;
+End;
+
+Function GIsAncestor(A,N:PGNode):Boolean;
+Begin
+ GIsAncestor:=False;
+ While N<>NIL do Begin
+  If N=A Then Begin
+   GIsAncestor:=True;
+   Exit;
+  End;
+  N:=N^.Parent;
+ End;
+End;
+
+Function GHasChildKind(P:PGNode;K:Byte):Boolean;
+Var
+ C:PGNode;
+Begin
+ GHasChildKind:=False;
+ C:=P^.First;
+ While C<>NIL do Begin
+  If C^.Kind=K Then GHasChildKind:=True;
+  C:=C^.Next;
+ End;
+End;
+
+Function GChildKind(P:PGNode;K:Byte):PGNode;
+Var
+ C:PGNode;
+Begin
+ GChildKind:=NIL;
+ C:=P^.First;
+ While C<>NIL do Begin
+  If C^.Kind=K Then Begin
+   GChildKind:=C;
+   Exit;
+  End;
+  C:=C^.Next;
+ End;
+End;
+
+ { Regles d'imbrication des elements (comme dans JMeter) }
+Function GCanContain(P:PGNode;K:Byte;Ignore:PGNode):Boolean;
+Var
+ R:Boolean;
+ C:PGNode;
+Begin
+ R:=False;
+ If P<>NIL Then Case P^.Kind of
+  nkPlan:R:=K in[nkGroup,nkHeaders,nkCookies,nkDefaults,nkVars,nkCsv,nkListener];
+  nkGroup:R:=GIsStep(K)or(K in[nkHeaders,nkCsv,nkTimer,nkTput,nkAssert]);
+  nkTx,nkOnce,nkIf,nkLoop,nkWhile,nkSimple:R:=GIsStep(K);
+  nkHttp:R:=K in[nkHeaders,nkAssert,nkExtract,nkTimer];
+  nkTcp,nkFile,nkExec,nkDns:R:=K in[nkAssert,nkExtract,nkTimer];
+ End;
+  { Un seul element de ce type par parent }
+ If R and(K in[nkCookies,nkDefaults,nkTimer,nkTput])Then Begin
+  C:=P^.First;
+  While C<>NIL do Begin
+   If(C^.Kind=K)and(C<>Ignore)Then R:=False;
+   C:=C^.Next;
+  End;
+ End;
+ GCanContain:=R;
+End;
+
+Function GKindName(K:Byte):String;
+Begin
+ Case K of
+  nkPlan:GKindName:='Plan de test';
+  nkGroup:GKindName:='Groupe d''unite~s';
+  nkHttp:GKindName:='Reque^te HTTP';
+  nkTcp:GKindName:='Reque^te TCP';
+  nkFile:GKindName:='Acce`s fichier';
+  nkExec:GKindName:='Exe~cution de programme';
+  nkDns:GKindName:='Re~solution DNS';
+  nkPause:GKindName:='Pause (Flow Control Action)';
+  nkTx:GKindName:='Contro^leur de transaction';
+  nkOnce:GKindName:='Contro^leur Une seule fois';
+  nkIf:GKindName:='Contro^leur Si (If)';
+  nkLoop:GKindName:='Contro^leur de boucle';
+  nkWhile:GKindName:='Contro^leur Tant que (While)';
+  nkSimple:GKindName:='Contro^leur simple';
+  nkHeaders:GKindName:='Gestionnaire d''en-te^tes HTTP';
+  nkCookies:GKindName:='Gestionnaire de te~moins HTTP';
+  nkDefaults:GKindName:='Valeurs HTTP par de~faut';
+  nkVars:GKindName:='Variables de~finies par l''utilisateur';
+  nkCsv:GKindName:='Source de donne~es CSV';
+  nkTimer:GKindName:='Minuterie';
+  nkTput:GKindName:='Minuterie de de~bit constant';
+  nkAssert:GKindName:='Assertion de re~ponse';
+  nkExtract:GKindName:='Extracteur';
+  nkListener:GKindName:='Re~cepteur';
+  Else GKindName:='';
+ End;
+End;
+
+Function GSecName(K:Byte):String;
+Begin
+ Case K of
+  nkHttp:GSecName:='HTTP';
+  nkTcp:GSecName:='TCP';
+  nkFile:GSecName:='FILE';
+  nkExec:GSecName:='EXEC';
+  nkDns:GSecName:='DNS';
+  nkPause:GSecName:='PAUSE';
+  nkTx:GSecName:='TRANSACTION';
+  nkOnce:GSecName:='ONCE';
+  nkIf:GSecName:='IF';
+  nkLoop:GSecName:='LOOP';
+  nkWhile:GSecName:='WHILE';
+  nkSimple:GSecName:='SIMPLE';
+  Else GSecName:='';
+ End;
+End;
+
+Function GEndName(K:Byte):String;
+Begin
+ Case K of
+  nkTx:GEndName:='ENDTRANSACTION';
+  nkOnce:GEndName:='ENDONCE';
+  nkIf:GEndName:='ENDIF';
+  nkLoop:GEndName:='ENDLOOP';
+  nkWhile:GEndName:='ENDWHILE';
+  Else GEndName:='ENDSIMPLE';
+ End;
+End;
+
+Function GAssertDesc(N:PGNode):String;
+Var
+ T,V:String;
+Begin
+ T:=GGet(N,'TYPE');
+ V:=GGet(N,'VALUE');
+ If T='CODE'Then GAssertDesc:='Assertion : code = '+V Else
+ If T='NOTCODE'Then GAssertDesc:='Assertion : code <> '+V Else
+ If T='NOTCONTAINS'Then GAssertDesc:='Assertion : ne contient pas "'+V+'"' Else
+ If T='EQUALS'Then GAssertDesc:='Assertion : e~gale "'+V+'"' Else
+ If T='NOTEQUALS'Then GAssertDesc:='Assertion : diffe~rente de "'+V+'"' Else
+ If T='HEADER'Then GAssertDesc:='Assertion d''en-te^te : "'+V+'"' Else
+ If T='NOTHEADER'Then GAssertDesc:='Assertion d''en-te^te : sans "'+V+'"' Else
+ If T='DURATION'Then GAssertDesc:='Assertion de dure~e : <= '+V+' ms' Else
+ If T='MINSIZE'Then GAssertDesc:='Assertion de taille : >= '+V+' octets' Else
+ If T='MAXSIZE'Then GAssertDesc:='Assertion de taille : <= '+V+' octets'
+               Else GAssertDesc:='Assertion : contient "'+V+'"';
+End;
+
+ { Texte affiche dans l'arbre }
+Function GLabel(N:PGNode):String;
+Var
+ S,T:String;
+Begin
+ S:='';
+ Case N^.Kind of
+  nkHeaders:S:='Gestionnaire d''en-te^tes HTTP ('+IStr(GCountKey(N,'HEADER'))+')';
+  nkCookies:S:='Gestionnaire de te~moins HTTP';
+  nkDefaults:S:='Valeurs HTTP par de~faut';
+  nkVars:S:='Variables de~finies par l''utilisateur ('+IStr(GCountKey(N,'VAR'))+')';
+  nkCsv:S:='Source CSV : '+GGet(N,'FILE');
+  nkTimer:Begin
+   T:=GGet(N,'TIMER');
+   If T='UNIFORM'Then S:='Minuterie ale~atoire uniforme ('+GGet(N,'TIMERDELAY')+' + 0..'+
+                       GGet(N,'TIMERRANGE')+' ms)' Else
+   If T='GAUSSIAN'Then S:='Minuterie gaussienne ('+GGet(N,'TIMERDELAY')+' ms, e~cart '+
+                        GGet(N,'TIMERRANGE')+')'
+                  Else S:='Minuterie constante ('+GGet(N,'TIMERDELAY')+' ms)';
+  End;
+  nkTput:S:='Minuterie de de~bit constant ('+GGet(N,'THROUGHPUT')+'/min)';
+  nkAssert:S:=GAssertDesc(N);
+  nkExtract:Begin
+   T:=GGet(N,'TYPE');
+   If T='JSON'Then S:='Extracteur JSON : '+GGet(N,'VAR')+' = '+GGet(N,'PATH') Else
+   If T='HEADER'Then S:='Extracteur d''en-te^te : '+GGet(N,'VAR')+' = '+GGet(N,'HEADER') Else
+   If T='REGEX'Then S:='Extracteur d''expression re~gulie`re : '+GGet(N,'VAR')
+               Else S:='Extracteur par bornes : '+GGet(N,'VAR');
+  End;
+  Else Begin
+   S:=GGet(N,'NAME');
+   If S=''Then S:=GKindName(N^.Kind);
+  End;
+ End;
+ GLabel:=S;
+End;
+
+{ --- Ecriture de l'arbre au format PMT ------------------------------- }
+
+Procedure GWriteKV(Var F:Text;Off:Boolean;Const Key,Value:String);
+Begin
+ If Off Then Write(F,'-');
+ WriteLn(F,Key,'=',Value);
+End;
+
+Procedure GWriteProps(Var F:Text;N:PGNode;Off:Boolean);
+Var
+ P:PItem;
+Begin
+ P:=N^.Props;
+ While P<>NIL do Begin
+  If PS(P^.B)<>''Then GWriteKV(F,Off or P^.Off,PS(P^.A),PS(P^.B));
+  P:=P^.Next;
+ End;
+End;
+
+ { Elements rattaches a une section (en-tetes, minuteries, assertions...) }
+Procedure GWriteItem(Var F:Text;C:PGNode);
+Var
+ T:String;
+Begin
+ Case C^.Kind of
+  nkHeaders,nkVars,nkDefaults:GWriteProps(F,C,C^.Off);
+  nkCookies:GWriteKV(F,C^.Off,'COOKIES','true');
+  nkTimer:Begin
+   T:=GGet(C,'TIMER');
+   If T=''Then T:='CONSTANT';
+   GWriteKV(F,C^.Off,'TIMER',T);
+   WriteLn(F,'TIMERDELAY=',StrToLong(GGet(C,'TIMERDELAY'),0));
+   WriteLn(F,'TIMERRANGE=',StrToLong(GGet(C,'TIMERRANGE'),0));
+  End;
+  nkTput:GWriteKV(F,C^.Off,'THROUGHPUT',GGet(C,'THROUGHPUT'));
+  nkAssert:Begin
+   T:=GGet(C,'TYPE');
+   If T=''Then T:='CONTAINS';
+   GWriteKV(F,C^.Off,'ASSERT_'+T,GGet(C,'VALUE'));
+  End;
+  nkExtract:Begin
+   T:=GGet(C,'TYPE');
+   If T='JSON'Then GWriteKV(F,C^.Off,'EXTRACT_JSON',GGet(C,'VAR')+'|'+GGet(C,'PATH')+'|'+GGet(C,'DEFAULT')) Else
+   If T='HEADER'Then GWriteKV(F,C^.Off,'EXTRACT_HEADER',GGet(C,'VAR')+'|'+GGet(C,'HEADER')+'|'+
+                              GGet(C,'DEFAULT')) Else
+   If T='REGEX'Then GWriteKV(F,C^.Off,'EXTRACT_REGEX',GGet(C,'VAR')+'|'+GGet(C,'REGEX')+'|'+
+                             IStr(StrToLong(GGet(C,'MATCH'),1))+'|'+GGet(C,'DEFAULT'))
+    Else GWriteKV(F,C^.Off,'EXTRACT',GGet(C,'VAR')+'|'+GGet(C,'LEFT')+'|'+GGet(C,'RIGHT')+'|'+
+                  IStr(StrToLong(GGet(C,'MATCH'),1))+'|'+GGet(C,'DEFAULT'));
+  End;
+ End;
+End;
+
+Procedure GWriteItems(Var F:Text;N:PGNode);
+Var
+ C:PGNode;
+Begin
+ C:=N^.First;
+ While C<>NIL do Begin
+  If GIsItem(C^.Kind)Then GWriteItem(F,C);
+  C:=C^.Next;
+ End;
+End;
+
+Procedure GWriteSection(Var F:Text;N:PGNode;Const Sec:String);
+Begin
+ WriteLn(F);
+ If N^.Off Then WriteLn(F,'[-',Sec,']')
+           Else WriteLn(F,'[',Sec,']');
+ GWriteProps(F,N,False);
+End;
+
+Procedure GWriteCsvs(Var F:Text;N:PGNode);
+Var
+ C:PGNode;
+Begin
+ C:=N^.First;
+ While C<>NIL do Begin
+  If C^.Kind=nkCsv Then GWriteSection(F,C,'CSV');
+  C:=C^.Next;
+ End;
+End;
+
+Procedure GWriteStep(Var F:Text;N:PGNode);
+Var
+ C:PGNode;
+Begin
+ GWriteSection(F,N,GSecName(N^.Kind));
+ GWriteItems(F,N);
+ If GIsCtl(N^.Kind)Then Begin
+  C:=N^.First;
+  While C<>NIL do Begin
+   If GIsStep(C^.Kind)Then GWriteStep(F,C);
+   C:=C^.Next;
+  End;
+  WriteLn(F);
+  WriteLn(F,'[',GEndName(N^.Kind),']');
+ End;
+End;
+
+Function GWriteFile(Const FileName:String;Root:PGNode):Boolean;
+Var
+ F:Text;
+ C,D:PGNode;
+Begin
+ GWriteFile:=False;
+ Assign(F,FileName);
+ {$I-}Rewrite(F);{$I+}
+ If IOResult<>0 Then Exit;
+ WriteLn(F,'; Plan de test PMETER ',PMeterVersion,' - ',DateTimeStr);
+ WriteLn(F);
+ WriteLn(F,'[PLAN]');
+ GWriteProps(F,Root,False);
+ If Not GHasChildKind(Root,nkCookies)Then WriteLn(F,'COOKIES=false');
+ GWriteItems(F,Root);
+ GWriteCsvs(F,Root);
+ C:=Root^.First;
+ While C<>NIL do Begin
+  If C^.Kind=nkGroup Then Begin
+   GWriteSection(F,C,'THREADGROUP');
+   GWriteItems(F,C);
+   GWriteCsvs(F,C);
+   D:=C^.First;
+   While D<>NIL do Begin
+    If GIsStep(D^.Kind)Then GWriteStep(F,D);
+    D:=D^.Next;
+   End;
+  End;
+  C:=C^.Next;
+ End;
+ C:=Root^.First;
+ While C<>NIL do Begin
+  If C^.Kind=nkListener Then GWriteSection(F,C,'LISTENER');
+  C:=C^.Next;
+ End;
+ {$I-}Close(F);{$I+}
+ GWriteFile:=IOResult=0;
+End;
+
+{ --- Lecture d'un fichier PMT dans l'arbre --------------------------- }
+
+Function GChildOrNew(P:PGNode;K:Byte):PGNode;
+Var
+ C:PGNode;
+Begin
+ C:=GChildKind(P,K);
+ If C=NIL Then Begin
+  C:=GNew(K);
+  GAppend(P,C);
+ End;
+ GChildOrNew:=C;
+End;
+
+ { Cle d'element (en-tete, minuterie, assertion, extracteur) : ajoute
+   l'enfant correspondant. Retourne False si la cle n'en est pas une. }
+Function GReadItemKey(P:PGNode;Const Key,Value:String;Off:Boolean):Boolean;
+Var
+ C:PGNode;
+ T:String;
+Begin
+ GReadItemKey:=True;
+ If Key='HEADER'Then Begin
+  C:=GChildOrNew(P,nkHeaders);
+  GAddProp(C,'HEADER',Value,Off);
+ End
+  Else
+ If(Key='TIMER')or(Key='TIMERDELAY')or(Key='TIMERRANGE')or((Key='THINK')and(P^.Kind=nkGroup))Then Begin
+  C:=GChildOrNew(P,nkTimer);
+  If Key='TIMER'Then Begin
+   T:=UpStr(Value);
+   If(T='UNIFORM')or(T='UNIFORME')or(T='RANDOM')Then T:='UNIFORM' Else
+   If(T='GAUSSIAN')or(T='GAUSSIEN')Then T:='GAUSSIAN'
+                                   Else T:='CONSTANT';
+   GSet(C,'TIMER',T);
+   If Off Then C^.Off:=True;
+  End
+   Else
+  If Key='TIMERRANGE'Then GSet(C,'TIMERRANGE',Value)
+   Else
+  Begin
+   GSet(C,'TIMERDELAY',Value);
+   If Not GHas(C,'TIMER')Then GSet(C,'TIMER','CONSTANT');
+  End;
+ End
+  Else
+ If(Key='THROUGHPUT')and(P^.Kind=nkGroup)Then Begin
+  C:=GChildOrNew(P,nkTput);
+  GSet(C,'THROUGHPUT',Value);
+  C^.Off:=Off;
+ End
+  Else
+ If Copy(Key,1,7)='ASSERT_'Then Begin
+  T:=Copy(Key,8,255);
+  If T='RESPONSECODE'Then T:='CODE' Else
+  If T='TEXT'Then T:='CONTAINS' Else
+  If T='MAXTIME'Then T:='DURATION' Else
+  If T='SIZE'Then T:='MINSIZE';
+  C:=GNew(nkAssert);
+  GSet(C,'TYPE',T);
+  GSet(C,'VALUE',Value);
+  C^.Off:=Off;
+  GAppend(P,C);
+ End
+  Else
+ If Copy(Key,1,7)='EXTRACT'Then Begin
+  C:=GNew(nkExtract);
+  C^.Off:=Off;
+  GAppend(P,C);
+  GSet(C,'VAR',FieldOf(Value,'|',1));
+  If Key='EXTRACT_JSON'Then Begin
+   GSet(C,'TYPE','JSON');
+   GSet(C,'PATH',FieldOf(Value,'|',2));
+   GSet(C,'DEFAULT',FieldOf(Value,'|',3));
+  End
+   Else
+  If Key='EXTRACT_HEADER'Then Begin
+   GSet(C,'TYPE','HEADER');
+   GSet(C,'HEADER',FieldOf(Value,'|',2));
+   GSet(C,'DEFAULT',FieldOf(Value,'|',3));
+  End
+   Else
+  If Key='EXTRACT_REGEX'Then Begin
+   GSet(C,'TYPE','REGEX');
+   GSet(C,'REGEX',FieldOf(Value,'|',2));
+   GSet(C,'MATCH',FieldOf(Value,'|',3));
+   GSet(C,'DEFAULT',FieldOf(Value,'|',4));
+  End
+   Else
+  Begin
+   GSet(C,'TYPE','BOUNDARY');
+   GSet(C,'LEFT',FieldOf(Value,'|',2));
+   GSet(C,'RIGHT',FieldOf(Value,'|',3));
+   GSet(C,'MATCH',FieldOf(Value,'|',4));
+   GSet(C,'DEFAULT',FieldOf(Value,'|',5));
+  End;
+ End
+  Else
+ GReadItemKey:=False;
+End;
+
+ { Normalisation des synonymes de cles }
+Function GNormKey(K:Byte;Const Key:String):String;
+Var
+ R:String;
+Begin
+ R:=Key;
+ If(R='LABEL')or(R='NOM')Then R:='NAME' Else
+ If R='THINKTIME'Then R:='THINK';
+ Case K of
+  nkPlan:If R='CONSECUTIVE'Then R:='SERIAL' Else
+         If R='APDEX_SATISFIED'Then R:='APDEX_T' Else
+         If R='APDEX_TOLERATED'Then R:='APDEX_F' Else
+         If R='DESCRIPTION'Then R:='COMMENT' Else
+         If R='DEFAULTURL'Then R:='BASEURL' Else
+         If R='VARIABLE'Then R:='VAR';
+  nkGroup:If(R='USERS')or(R='UNITES')Then R:='THREADS' Else
+          If R='RAMP'Then R:='RAMPUP' Else
+          If(R='COUNT')or(R='ITERATIONS')Then R:='LOOPS' Else
+          If R='DUREE'Then R:='DURATION' Else
+          If R='DELAI'Then R:='DELAY';
+  nkHttp:If R='PATH'Then R:='URL' Else
+         If R='FOLLOWREDIRECTS'Then R:='FOLLOW';
+  nkTcp:If R='SERVER'Then R:='HOST' Else
+        If(R='REQUEST')or(R='DATA')Then R:='SEND';
+  nkDns:If R='SERVER'Then R:='HOST';
+  nkFile:If(R='FILE')or(R='FICHIER')Then R:='PATH' Else
+         If R='TAILLE'Then R:='SIZE';
+  nkExec:If(R='COMMAND')or(R='PROGRAMME')Then R:='PROGRAM' Else
+         If(R='ARGS')or(R='ARGUMENTS')Then R:='PARAMS' Else
+         If R='RETURNCODE'Then R:='EXITCODE';
+  nkPause:If(R='DELAY')or(R='DUREE')Then R:='DURATION';
+  nkLoop:If(R='LOOPS')or(R='ITERATIONS')Then R:='COUNT';
+  nkIf,nkWhile:If R='IF'Then R:='CONDITION';
+  nkCsv:If(R='FILENAME')or(R='FICHIER')Then R:='FILE' Else
+        If(R='VARIABLES')or(R='NAMES')Then R:='VARS' Else
+        If R='DELIM'Then R:='DELIMITER';
+  nkListener:If R='FICHIER'Then R:='FILE';
+ End;
+ GNormKey:=R;
+End;
+
+Function GReadFile(Const FileName:String):PGNode;
+Var
+ F:Text;
+ Line,Sec,Key,Value:String;
+ Root,Cur,Grp,N:PGNode;
+ Stack:Array[1..32] of PGNode;
+ Depth,P:Integer;
+ Off,KeyOff,CookieSeen:Boolean;
+ K:Byte;
+Begin
+ GReadFile:=NIL;
+ Assign(F,FileName);
+ {$I-}Reset(F);{$I+}
+ If IOResult<>0 Then Exit;
+ Root:=GNew(nkPlan);
+ GSet(Root,'NAME','Plan de test');
+ Cur:=Root;
+ Grp:=NIL;
+ Depth:=0;
+ CookieSeen:=False;
+ While Not EOF(F)do Begin
+  ReadLn(F,Line);
+  Line:=Trim(Line);
+  If(Line='')or(Line[1]in[';','#'])or(Copy(Line,1,2)='//')Then Continue;
+  If Line[1]='['Then Begin
+   P:=Pos(']',Line);
+   If P=0 Then P:=Length(Line)+1;
+   Sec:=UpStr(Trim(Copy(Line,2,P-2)));
+   Off:=(Sec<>'')and(Sec[1]='-');
+   If Off Then Sec:=Trim(Copy(Sec,2,255));
+   K:=0;
+   If(Sec='PLAN')or(Sec='TESTPLAN')Then Begin
+    Cur:=Root;
+    Continue;
+   End;
+   If(Sec='VARIABLES')or(Sec='VARS')Then Begin
+    Cur:=GNew(nkVars);
+    Cur^.Off:=Off;
+    GAppend(Root,Cur);
+    Continue;
+   End;
+   If(Sec='THREADGROUP')or(Sec='GROUP')or(Sec='GROUPE')Then Begin
+    Grp:=GNew(nkGroup);
+    Grp^.Off:=Off;
+    GSet(Grp,'NAME','Groupe d''unites');
+    GAppend(Root,Grp);
+    Depth:=1;
+    Stack[1]:=Grp;
+    Cur:=Grp;
+    Continue;
+   End;
+   If(Sec='HTTP')or(Sec='REQUEST')or(Sec='HTTPREQUEST')Then K:=nkHttp Else
+   If Sec='TCP'Then K:=nkTcp Else
+   If(Sec='FILE')or(Sec='FICHIER')Then K:=nkFile Else
+   If(Sec='EXEC')or(Sec='PROCESS')Then K:=nkExec Else
+   If Sec='DNS'Then K:=nkDns Else
+   If Sec='PAUSE'Then K:=nkPause Else
+   If Sec='TRANSACTION'Then K:=nkTx Else
+   If(Sec='ONCE')or(Sec='ONCEONLY')Then K:=nkOnce Else
+   If(Sec='IF')or(Sec='SI')Then K:=nkIf Else
+   If(Sec='LOOP')or(Sec='BOUCLE')Then K:=nkLoop Else
+   If(Sec='WHILE')or(Sec='TANTQUE')Then K:=nkWhile Else
+   If(Sec='SIMPLE')or(Sec='CONTROLLER')Then K:=nkSimple;
+   If K<>0 Then Begin
+    If Grp=NIL Then Begin
+     Grp:=GNew(nkGroup);
+     GSet(Grp,'NAME','Groupe d''unites');
+     GAppend(Root,Grp);
+     Depth:=1;
+     Stack[1]:=Grp;
+    End;
+    N:=GNew(K);
+    N^.Off:=Off;
+    GAppend(Stack[Depth],N);
+    If GIsCtl(K)and(Depth<32)Then Begin
+     Inc(Depth);
+     Stack[Depth]:=N;
+     N^.Open:=True;
+    End;
+    Cur:=N;
+    Continue;
+   End;
+   If(Copy(Sec,1,3)='END')or(Sec='/TRANSACTION')Then Begin
+    If Depth>1 Then Dec(Depth);
+    Cur:=NIL;
+    Continue;
+   End;
+   If(Sec='CSV')or(Sec='CSVDATASET')Then Begin
+    Cur:=GNew(nkCsv);
+    Cur^.Off:=Off;
+    If Grp=NIL Then GAppend(Root,Cur)
+               Else GAppend(Grp,Cur);
+    Continue;
+   End;
+   If(Sec='LISTENER')or(Sec='RECEPTEUR')Then Begin
+    Cur:=GNew(nkListener);
+    Cur^.Off:=Off;
+    GSet(Cur,'NAME','Rapport de synthese');
+    GSet(Cur,'TYPE','SUMMARY');
+    GAppend(Root,Cur);
+    Continue;
+   End;
+   Cur:=NIL;
+   Continue;
+  End;
+  If Cur=NIL Then Continue;
+  P:=Pos('=',Line);
+  If P=0 Then Continue;
+  Key:=UpStr(Trim(Copy(Line,1,P-1)));
+  Value:=Trim(Copy(Line,P+1,255));
+  If(Length(Value)>=2)and(Value[1]='"')and(Value[Length(Value)]='"')Then
+   Value:=Copy(Value,2,Length(Value)-2);
+  KeyOff:=(Key<>'')and(Key[1]='-');
+  If KeyOff Then Key:=Copy(Key,2,255);
+  Key:=GNormKey(Cur^.Kind,Key);
+  Case Cur^.Kind of
+   nkPlan:Begin
+    If(Key='BASEURL')or(Key='PROXY')or(Key='KEEPALIVE')or(Key='TIMEOUT')or
+      (Key='CONNECTTIMEOUT')or(Key='USERAGENT')Then Begin
+     N:=GChildOrNew(Root,nkDefaults);
+     GSet(N,Key,Value);
+     If KeyOff Then N^.Off:=True;
+    End
+     Else
+    If Key='COOKIES'Then Begin
+     CookieSeen:=True;
+     If StrToBool(Value,True)or KeyOff Then Begin
+      N:=GChildOrNew(Root,nkCookies);
+      N^.Off:=KeyOff;
+     End;
+    End
+     Else
+    If Key='VAR'Then GAddProp(GChildOrNew(Root,nkVars),'VAR',Value,KeyOff) Else
+    If Key='HEADER'Then GAddProp(GChildOrNew(Root,nkHeaders),'HEADER',Value,KeyOff)
+     Else GSet(Root,Key,Value);
+   End;
+   nkVars:GAddProp(Cur,'VAR',Key+'='+Value,KeyOff);
+   nkCsv:Begin
+    If Key='DELIMITER'Then Begin
+     If Value=''Then Value:=',';
+    End;
+    GSet(Cur,Key,Value);
+   End;
+   nkListener:Begin
+    If Key='TYPE'Then Value:=ListenerTypeName(ParseListenerType(Value));
+    GSet(Cur,Key,Value);
+   End;
+   Else Begin
+    If Not GReadItemKey(Cur,Key,Value,KeyOff)Then Begin
+     If Key='PARAM'Then GAddProp(Cur,Key,Value,KeyOff) Else
+     If(Key='PORT')and(Cur^.Kind=nkTcp)Then GSet(Cur,'HOST',GGet(Cur,'HOST')+':'+Value) Else
+     If Key='ONERROR'Then GSet(Cur,Key,UpStr(Value)) Else
+     If Key='METHOD'Then GSet(Cur,Key,UpStr(Value)) Else
+     If Key='MODE'Then GSet(Cur,Key,UpStr(Value))
+                  Else GSet(Cur,Key,Value);
+    End;
+   End;
+  End;
+ End;
+ Close(F);
+ If Not CookieSeen Then GChildOrNew(Root,nkCookies);
+ GReadFile:=Root;
+End;
+
+ { Nouveau noeud a partir d'un modele du menu Ajouter }
+Function GFromTpl(T:Integer):PGNode;
+Var
+ N:PGNode;
+Begin
+ N:=GNew(TplKind[T]);
+ GSetProps(N,TplProps[T]);
+ GFromTpl:=N;
+End;
+
+{ -------------------------------------------------------------------
+  Interface graphique : commandes, menus deroulants et contextuels
+  ------------------------------------------------------------------- }
+
+Const
+  { Fichier }
+ cmNew=1;
+ cmOpen=2;
+ cmMerge=3;
+ cmReload=4;
+ cmSave=5;
+ cmSaveAs=6;
+ cmExportJmx=7;
+ cmPlanText=8;
+ cmQuit=9;
+  { Edition }
+ cmUndo=10;
+ cmRedo=11;
+ cmCut=12;
+ cmCopy=13;
+ cmPaste=14;
+ cmDup=15;
+ cmDelete=16;
+ cmRename=17;
+ cmToggle=18;
+ cmMoveUp=19;
+ cmMoveDown=20;
+ cmExpandAll=21;
+ cmCollapseAll=22;
+ cmAddMenu=23;
+ cmContext=24;
+ cmSelAll=25;
+  { Rechercher }
+ cmFind=30;
+ cmFindNext=31;
+ cmReplace=32;
+ cmClearFind=33;
+  { Execution }
+ cmStart=40;
+ cmStartNoPause=41;
+ cmValidate=42;
+ cmStartGroup=43;
+ cmStop=44;
+ cmShutdown=45;
+ cmClear=46;
+ cmOverrides=47;
+ cmCheckPlan=48;
+  { Resultats }
+ cmCharts=50;
+ cmHtml=51;
+ cmLoadJtl=52;
+ cmExportCsv=53;
+ cmTextReport=54;
+ cmLog=55;
+ cmTpl=60;          { 60..64 : modeles de plans }
+ cmRecent=70;       { 70..75 : fichiers recents }
+  { Options }
+ cmPrefs=80;
+ cmOptToolbar=81;
+ cmOptOpenHtml=82;
+ cmOptKeepBody=83;
+ cmOptConfirm=84;
+  { Outils }
+ cmFunctions=90;
+ cmWizard=91;
+ cmSamplePlan=92;
+  { Aide }
+ cmHelp=100;
+ cmKeys=101;
+ cmCmdLine=102;
+ cmWeb=103;
+ cmAbout=104;
+  { Vues des recepteurs }
+ cmChart=200;       { 200..205 : type de graphique }
+ cmLstClear=210;
+ cmLstCsv=211;
+ cmLstCopy=212;
+ cmLstGenHtml=213;
+ cmLstOpenFile=214;
+  { Champs de saisie }
+ cmFCut=220;
+ cmFCopy=221;
+ cmFPaste=222;
+ cmFSelAll=223;
+ cmFClear=224;
+  { Boites de dialogue }
+ cmOk=250;
+ cmCancel=251;
+ cmYes=252;
+ cmNo=253;
+ cmBrowse=260;
+  { Ajout d'elements et insertion d'un parent }
+ cmAdd=1000;        { 1000+modele }
+ cmWrap=1100;       { 1100+modele }
+ cmItem=5000;       { 5000+n : choix dans une liste deroulante }
+ cmFunc=5100;       { 5100+n : insertion d'une fonction }
+
+ MaxMenus=48;
+ MaxMItems=360;
+ mfSep=1;
+ MaxFuncs=12;
+ FuncText:Array[1..MaxFuncs] of String[40]=(
+  '${__threadNum}','${__iteration}','${__Random(1,100)}','${__RandomString(8)}',
+  '${__time}','${__counter}','${__UUID}','${__env(NOM)}','${__P(nom,defaut)}',
+  '${__groupName}','${__threadNum}-${__iteration}','${variable}');
+ FuncDesc:Array[1..MaxFuncs] of String[46]=(
+  'Nume~ro de l''unite~','Nume~ro de l''ite~ration','Nombre ale~atoire',
+  'Chai^ne ale~atoire','Horodatage (ms)','Compteur global','Identifiant unique (UUID)',
+  'Variable d''environnement','Proprie~te~ avec de~faut','Nom du groupe','Unite~-ite~ration',
+  'Re~fe~rence a` une variable');
+
+Type
+ TMItem=Record
+  Text:String[46];
+  Hot:String[14];
+  Cmd:Word;
+  Sub:Byte;
+  Flags:Byte;
+ End;
+ TMItems=Array[1..MaxMItems] of TMItem;
+ TMLevel=Record
+  M:Integer;
+  X,Y,W,H:Integer;
+  Sel:Integer;
+ End;
+
+Var
+ MItems:^TMItems;
+ MFirst,MCount:Array[1..MaxMenus] of Integer;
+ MenuN,MItemN:Integer;
+ BarN:Integer;
+ BarMenu:Array[1..9] of Byte;
+ BarTitle:Array[1..9] of String[14];
+ BarX:Array[1..10] of Integer;
+ MLv:Array[1..6] of TMLevel;
+ MDepth:Integer;
+ mnAdd,mnWrap,mnRecent,mnCtx,mnList,mnFunc,mnFile:Integer;
+ MDynBase:Integer;
+
+Function GCmdEnabled(Cmd:Word):Boolean;Forward;
+Function GCmdChecked(Cmd:Word):Boolean;Forward;
+Procedure GRedrawAll;Forward;
+
+Function MNew:Integer;
+Begin
+ Inc(MenuN);
+ MFirst[MenuN]:=MItemN+1;
+ MCount[MenuN]:=0;
+ MNew:=MenuN;
+End;
+
+Procedure MAdd(M:Integer;Const Text,Hot:String;Cmd:Word);
+Begin
+ If MItemN>=MaxMItems Then Exit;
+ Inc(MItemN);
+ MItems^[MItemN].Text:=Text;
+ MItems^[MItemN].Hot:=Fr(Hot);
+ MItems^[MItemN].Cmd:=Cmd;
+ MItems^[MItemN].Sub:=0;
+ MItems^[MItemN].Flags:=0;
+ Inc(MCount[M]);
+End;
+
+Procedure MSep(M:Integer);
+Begin
+ MAdd(M,'','',0);
+ MItems^[MItemN].Flags:=mfSep;
+End;
+
+Procedure MSub(M:Integer;Const Text:String;Sub:Integer);
+Begin
+ MAdd(M,Text,'',0);
+ MItems^[MItemN].Sub:=Sub;
+End;
+
+ { Menu dynamique (contextuel, liste, fichiers recents) : reutilise la
+   zone situee apres les menus fixes }
+Function MDyn:Integer;
+Begin
+ MItemN:=MDynBase;
+ MenuN:=mnCtx-1;
+ MDyn:=MNew;
+End;
+
+Function MItem(M,I:Integer):Integer;
+Begin
+ MItem:=MFirst[M]+I-1;
+End;
+
+Function MEnabled(M,I:Integer):Boolean;
+Var
+ P,J:Integer;
+Begin
+ P:=MItem(M,I);
+ If(MItems^[P].Flags and mfSep)<>0 Then MEnabled:=False Else
+ If MItems^[P].Sub<>0 Then Begin
+  MEnabled:=False;
+  For J:=1 to MCount[MItems^[P].Sub]do If MEnabled(MItems^[P].Sub,J)Then Begin
+   MEnabled:=True;
+   Exit;
+  End;
+ End
+  Else
+ If MItems^[P].Cmd=0 Then MEnabled:=False
+                     Else MEnabled:=GCmdEnabled(MItems^[P].Cmd);
+End;
+
+Procedure MMeasure(M:Integer;Var W,H:Integer);
+Var
+ I,P,L,LH:Integer;
+Begin
+ L:=0;
+ LH:=0;
+ H:=4;
+ For I:=1 to MCount[M]do Begin
+  P:=MItem(M,I);
+  If(MItems^[P].Flags and mfSep)<>0 Then Inc(H,7)
+   Else
+  Begin
+   Inc(H,GuRowH+2);
+   If Length(Fr(MItems^[P].Text))>L Then L:=Length(Fr(MItems^[P].Text));
+   If Length(MItems^[P].Hot)>LH Then LH:=Length(MItems^[P].Hot);
+  End;
+ End;
+ W:=L*8+LH*8+48;
+ If W<130 Then W:=130;
+ If W>GuW-4 Then W:=GuW-4;
+End;
+
+Function MItemY(L,I:Integer):Integer;
+Var
+ J,Y,P:Integer;
+Begin
+ Y:=MLv[L].Y+2;
+ For J:=1 to I-1 do Begin
+  P:=MItem(MLv[L].M,J);
+  If(MItems^[P].Flags and mfSep)<>0 Then Inc(Y,7)
+                                    Else Inc(Y,GuRowH+2);
+ End;
+ MItemY:=Y;
+End;
+
+Function MItemAt(L,X,Y:Integer):Integer;
+Var
+ I,Y0,P,H:Integer;
+Begin
+ MItemAt:=0;
+ If Not GuIn(X,Y,MLv[L].X,MLv[L].Y,MLv[L].X+MLv[L].W-1,MLv[L].Y+MLv[L].H-1)Then Exit;
+ Y0:=MLv[L].Y+2;
+ For I:=1 to MCount[MLv[L].M]do Begin
+  P:=MItem(MLv[L].M,I);
+  If(MItems^[P].Flags and mfSep)<>0 Then H:=7
+                                    Else H:=GuRowH+2;
+  If(Y>=Y0)and(Y<Y0+H)Then Begin
+   MItemAt:=I;
+   Exit;
+  End;
+  Inc(Y0,H);
+ End;
+End;
+
+Procedure MDrawItem(L,I:Integer);
+Var
+ P,Y,X1,X2:Integer;
+ C:Byte;
+ En,Sel:Boolean;
+Begin
+ P:=MItem(MLv[L].M,I);
+ Y:=MItemY(L,I);
+ X1:=MLv[L].X+2;
+ X2:=MLv[L].X+MLv[L].W-3;
+ If(MItems^[P].Flags and mfSep)<>0 Then Begin
+  GuBar(X1,Y,X2,Y+6,ucLight);
+  GuLine(X1+2,Y+3,X2-2,Y+3,ucDark);
+  GuLine(X1+2,Y+4,X2-2,Y+4,ucWhite);
+  Exit;
+ End;
+ En:=MEnabled(MLv[L].M,I);
+ Sel:=MLv[L].Sel=I;
+ If Sel Then Begin
+  GuBar(X1,Y,X2,Y+GuRowH+1,ucBlue);
+  If En Then C:=ucWhite
+        Else C:=ucLight;
+ End
+  Else
+ Begin
+  GuBar(X1,Y,X2,Y+GuRowH+1,ucLight);
+  If En Then C:=ucBlack
+        Else C:=ucDark;
+ End;
+ If(Not Sel)and Not En Then GuText(X1+21,Y+5,Fr(MItems^[P].Text),ucWhite);
+ GuText(X1+20,Y+4,Fr(MItems^[P].Text),C);
+ If MItems^[P].Hot<>''Then
+  GuText(X2-6-Length(MItems^[P].Hot)*8,Y+4,MItems^[P].Hot,C);
+ If MItems^[P].Sub<>0 Then GuArrow(X2-7,Y+7,2,C)
+  Else
+ If(MItems^[P].Cmd<>0)and GCmdChecked(MItems^[P].Cmd)Then Begin
+  GuLine(X1+5,Y+7,X1+8,Y+10,C);
+  GuLine(X1+5,Y+8,X1+8,Y+11,C);
+  GuLine(X1+8,Y+10,X1+14,Y+3,C);
+  GuLine(X1+8,Y+11,X1+14,Y+4,C);
+ End;
+End;
+
+Procedure MDrawLevel(L:Integer);
+Var
+ I:Integer;
+Begin
+ GuBegin;
+ With MLv[L] do Begin
+  GuBar(X+3,Y+H,X+W+2,Y+H+2,ucDark);
+  GuBar(X+W,Y+3,X+W+2,Y+H+2,ucDark);
+  GuBar(X,Y,X+W-1,Y+H-1,ucLight);
+  GuRect(X,Y,X+W-1,Y+H-1,ucBlack);
+  GuBevel(X+1,Y+1,X+W-2,Y+H-2,True);
+ End;
+ For I:=1 to MCount[MLv[L].M]do MDrawItem(L,I);
+ GuEnd;
+End;
+
+Procedure MOpenLevel(M,X,Y:Integer);
+Var
+ W,H:Integer;
+Begin
+ If MDepth>=6 Then Exit;
+ MMeasure(M,W,H);
+ Inc(MDepth);
+ If X+W+3>GuW Then X:=GuW-W-3;
+ If X<0 Then X:=0;
+ If Y+H+3>GuH Then Y:=GuH-H-3;
+ If Y<0 Then Y:=0;
+ MLv[MDepth].M:=M;
+ MLv[MDepth].X:=X;
+ MLv[MDepth].Y:=Y;
+ MLv[MDepth].W:=W;
+ MLv[MDepth].H:=H;
+ MLv[MDepth].Sel:=0;
+ MDrawLevel(MDepth);
+End;
+
+ { Ouvre le sous-menu de l'element selectionne du niveau L }
+Procedure MOpenSub(L:Integer);
+Var
+ P,X:Integer;
+ W,H:Integer;
+Begin
+ P:=MItem(MLv[L].M,MLv[L].Sel);
+ If(MItems^[P].Sub=0)or Not MEnabled(MLv[L].M,MLv[L].Sel)Then Exit;
+ MMeasure(MItems^[P].Sub,W,H);
+ X:=MLv[L].X+MLv[L].W-4;
+ If X+W+3>GuW Then X:=MLv[L].X-W+4;
+ MOpenLevel(MItems^[P].Sub,X,MItemY(L,MLv[L].Sel)-3);
+End;
+
+Procedure MCloseTo(L:Integer);
+Var
+ I:Integer;
+Begin
+ If MDepth<=L Then Exit;
+ MDepth:=L;
+ GuBegin;
+ GRedrawAll;
+ For I:=1 to MDepth do MDrawLevel(I);
+ GuEnd;
+End;
+
+Procedure MSetSel(L,I:Integer);
+Var
+ Old:Integer;
+Begin
+ If MLv[L].Sel=I Then Exit;
+ Old:=MLv[L].Sel;
+ MLv[L].Sel:=I;
+ GuBegin;
+ If Old>0 Then MDrawItem(L,Old);
+ If I>0 Then MDrawItem(L,I);
+ GuEnd;
+End;
+
+Procedure MMove(L,D:Integer);
+Var
+ I,N,K:Integer;
+Begin
+ N:=MCount[MLv[L].M];
+ If N=0 Then Exit;
+ I:=MLv[L].Sel;
+ K:=0;
+ Repeat
+  Inc(I,D);
+  If I<1 Then I:=N;
+  If I>N Then I:=1;
+  Inc(K);
+ Until((MItems^[MItem(MLv[L].M,I)].Flags and mfSep)=0)or(K>N);
+ MSetSel(L,I);
+End;
+
+Function GMenuBarAt(X,Y:Integer):Integer;
+Var
+ I:Integer;
+Begin
+ GMenuBarAt:=0;
+ If(Y<0)or(Y>15)Then Exit;
+ For I:=1 to BarN do If(X>=BarX[I])and(X<BarX[I+1])Then GMenuBarAt:=I;
+End;
+
+ { Menu surgissant. Retour : commande (>0), 0 = annule,
+   -1 = menu de gauche, -2 = menu de droite, -(100+n) = menu n de la barre }
+Function GPopup(M,X,Y,Bar:Integer):LongInt;
+Var
+ E:TGEvent;
+ L,I,P,K:Integer;
+ C:Char;
+ Found:Boolean;
+
+ Function Activate(Lv,It:Integer):LongInt;
+ Var
+  Q:Integer;
+ Begin
+  Activate:=0;
+  Q:=MItem(MLv[Lv].M,It);
+  If Not MEnabled(MLv[Lv].M,It)Then Exit;
+  If MItems^[Q].Sub<>0 Then Begin
+   MSetSel(Lv,It);
+   MCloseTo(Lv);
+   MOpenSub(Lv);
+   If MDepth>Lv Then MMove(MDepth,1);
+  End
+   Else
+  Activate:=MItems^[Q].Cmd;
+ End;
+
+Begin
+ GPopup:=0;
+ MDepth:=0;
+ MOpenLevel(M,X,Y);
+ If MCount[M]=0 Then Begin
+  MCloseTo(0);
+  Exit;
+ End;
+ Repeat
+  GuWait(E);
+  Case E.What of
+   evMove:Begin
+    Found:=False;
+    For L:=MDepth downto 1 do If Not Found Then Begin
+     I:=MItemAt(L,E.X,E.Y);
+     If I>0 Then Begin
+      Found:=True;
+      If(MItems^[MItem(MLv[L].M,I)].Flags and mfSep)=0 Then Begin
+       If(L<MDepth)and(MLv[L].Sel<>I)Then MCloseTo(L);
+       MSetSel(L,I);
+       If(L=MDepth)and(MItems^[MItem(MLv[L].M,I)].Sub<>0)Then MOpenSub(L);
+      End;
+     End;
+    End;
+    If Not Found and(Bar>0)Then Begin
+     K:=GMenuBarAt(E.X,E.Y);
+     If(K>0)and(K<>Bar)Then Begin
+      MCloseTo(0);
+      GPopup:=-(100+K);
+      Exit;
+     End;
+    End;
+   End;
+   evDown,evUp:Begin
+    Found:=False;
+    For L:=MDepth downto 1 do If Not Found Then Begin
+     I:=MItemAt(L,E.X,E.Y);
+     If I>0 Then Begin
+      Found:=True;
+      If(E.What=evUp)or(MItems^[MItem(MLv[L].M,I)].Sub<>0)Then Begin
+       If(MItems^[MItem(MLv[L].M,I)].Sub<>0)and(L<MDepth)and(MLv[L].Sel=I)Then
+        { Sous-menu deja ouvert }
+       Else Begin
+        P:=Activate(L,I);
+        If P>0 Then Begin
+         MCloseTo(0);
+         GPopup:=P;
+         Exit;
+        End;
+       End;
+      End;
+     End;
+    End;
+    If Not Found and(E.What=evDown)Then Begin
+     K:=GMenuBarAt(E.X,E.Y);
+     MCloseTo(0);
+     If(Bar>0)and(K=Bar)Then GPopup:=0 Else
+     If(Bar>0)and(K>0)Then GPopup:=-(100+K);
+     Exit;
+    End;
+   End;
+   evKey:Begin
+    L:=MDepth;
+    Case E.Key of
+     kbClosed:Begin
+      MCloseTo(0);
+      Exit;
+     End;
+     kbUp:MMove(L,-1);
+     kbDown:MMove(L,1);
+     kbHome:Begin
+      MLv[L].Sel:=0;
+      MMove(L,1);
+     End;
+     kbEnd:Begin
+      MLv[L].Sel:=MCount[MLv[L].M]+1;
+      MMove(L,-1);
+     End;
+     kbRight:Begin
+      If(MLv[L].Sel>0)and(MItems^[MItem(MLv[L].M,MLv[L].Sel)].Sub<>0)Then Begin
+       MOpenSub(L);
+       If MDepth>L Then MMove(MDepth,1);
+      End
+       Else
+      If Bar>0 Then Begin
+       MCloseTo(0);
+       GPopup:=-2;
+       Exit;
+      End;
+     End;
+     kbLeft:Begin
+      If L>1 Then MCloseTo(L-1) Else
+      If Bar>0 Then Begin
+       MCloseTo(0);
+       GPopup:=-1;
+       Exit;
+      End;
+     End;
+     kbEsc,kbF10,kbF12:Begin
+      If(L>1)and(E.Key=kbEsc)Then MCloseTo(L-1)
+       Else
+      Begin
+       MCloseTo(0);
+       Exit;
+      End;
+     End;
+     kbEnter,32:If MLv[L].Sel>0 Then Begin
+      P:=Activate(L,MLv[L].Sel);
+      If P>0 Then Begin
+       MCloseTo(0);
+       GPopup:=P;
+       Exit;
+      End;
+     End;
+     Else If(E.Key>32)and(E.Key<256)Then Begin
+       { Premiere lettre d'un element }
+      C:=UpCase(Chr(E.Key));
+      For I:=1 to MCount[MLv[L].M]do Begin
+       P:=MItem(MLv[L].M,I);
+       If(MItems^[P].Text<>'')and(UpCase(MItems^[P].Text[1])=C)and MEnabled(MLv[L].M,I)Then Begin
+        MSetSel(L,I);
+        P:=Activate(L,I);
+        If P>0 Then Begin
+         MCloseTo(0);
+         GPopup:=P;
+         Exit;
+        End;
+        Break;
+       End;
+      End;
+     End;
+    End;
+   End;
+  End;
+ Until False;
+End;
+
+{ --- Barre de menus -------------------------------------------------- }
+
+Procedure GDrawMenuBar(Active:Integer;Enabled:Boolean);
+Var
+ I:Integer;
+ C:Byte;
+Begin
+ GuBegin;
+ GuBar(0,0,GuW-1,15,ucLight);
+ GuLine(0,15,GuW-1,15,ucDark);
+ For I:=1 to BarN do Begin
+  If I=Active Then Begin
+   GuBar(BarX[I],1,BarX[I+1]-2,14,ucBlue);
+   C:=ucWhite;
+  End
+   Else
+  If Enabled Then C:=ucBlack
+             Else C:=ucDark;
+  GuText(BarX[I]+6,4,Fr(BarTitle[I]),C);
+ End;
+ GuEnd;
+End;
+
+ { Ouvre les menus de la barre a partir du menu Start }
+Function GMenuBarRun(Start:Integer):Word;
+Var
+ I:Integer;
+ R:LongInt;
+Begin
+ GMenuBarRun:=0;
+ I:=Start;
+ Repeat
+  GDrawMenuBar(I,True);
+  R:=GPopup(BarMenu[I],BarX[I],16,I);
+  If R>0 Then Begin
+   GDrawMenuBar(0,True);
+   GMenuBarRun:=R;
+   Exit;
+  End;
+  If R=0 Then Begin
+   GDrawMenuBar(0,True);
+   Exit;
+  End;
+  If R=-1 Then Begin
+   Dec(I);
+   If I<1 Then I:=BarN;
+  End
+   Else
+  If R=-2 Then Begin
+   Inc(I);
+   If I>BarN Then I:=1;
+  End
+   Else
+  I:=-R-100;
+ Until False;
+End;
+
+Procedure MBarAdd(Const Title:String;M:Integer);
+Begin
+ Inc(BarN);
+ BarTitle[BarN]:=Title;
+ BarMenu[BarN]:=M;
+ If BarN=1 Then BarX[1]:=4;
+ BarX[BarN+1]:=BarX[BarN]+Length(Fr(Title))*8+12;
+End;
+
+ { Construction de tous les menus fixes }
+Procedure GBuildMenus;
+Var
+ mSamp,mCtl,mCfg,mTim,mAss,mExt,mLst,mTpl,mWrapC,
+ mF,mE,mS,mR,mRes,mO,mT,mH,I:Integer;
+
+ Procedure AddTpl(M,A,B:Integer;Base:Word);
+ Var
+  J:Integer;
+ Begin
+  For J:=A to B do MAdd(M,TplText[J],'',Base+J);
+ End;
+
+Begin
+ New(MItems);
+ MenuN:=0;
+ MItemN:=0;
+ BarN:=0;
+  { Sous-menus Ajouter }
+ mSamp:=MNew;
+ AddTpl(mSamp,2,7,cmAdd);
+ mCtl:=MNew;
+ AddTpl(mCtl,8,13,cmAdd);
+ mCfg:=MNew;
+ AddTpl(mCfg,14,18,cmAdd);
+ mTim:=MNew;
+ AddTpl(mTim,19,22,cmAdd);
+ mAss:=MNew;
+ AddTpl(mAss,23,29,cmAdd);
+ mExt:=MNew;
+ AddTpl(mExt,30,33,cmAdd);
+ mLst:=MNew;
+ AddTpl(mLst,34,39,cmAdd);
+ mnAdd:=MNew;
+ MAdd(mnAdd,TplText[1],'',cmAdd+1);
+ MSep(mnAdd);
+ MSub(mnAdd,'E~chantillonneurs',mSamp);
+ MSub(mnAdd,'Contro^leurs logiques',mCtl);
+ MSub(mnAdd,'E~le~ments de configuration',mCfg);
+ MSub(mnAdd,'Minuteries',mTim);
+ MSub(mnAdd,'Assertions',mAss);
+ MSub(mnAdd,'Extracteurs (post-traitements)',mExt);
+ MSub(mnAdd,'Re~cepteurs',mLst);
+ mWrapC:=MNew;
+ AddTpl(mWrapC,8,13,cmWrap);
+ mnWrap:=mWrapC;
+  { Modeles }
+ mTpl:=MNew;
+ MAdd(mTpl,'Plan vide','',cmTpl);
+ MAdd(mTpl,'Test simple d''une URL','',cmTpl+1);
+ MAdd(mTpl,'Test d''un site Web (plusieurs pages)','',cmTpl+2);
+ MAdd(mTpl,'Test d''une API REST (jeton JSON)','',cmTpl+3);
+ MAdd(mTpl,'Plan d''exemple comple`te','',cmTpl+4);
+  { Fichiers recents (contenu mis a jour dynamiquement) }
+ mnRecent:=MNew;
+ For I:=1 to 6 do MAdd(mnRecent,'','',cmRecent+I-1);
+ MCount[mnRecent]:=0;
+  { Fichier }
+ mF:=MNew;
+ MAdd(mF,'Nouveau','Ctrl+N',cmNew);
+ MSub(mF,'Mode`les',mTpl);
+ MAdd(mF,'Ouvrir...','Ctrl+O',cmOpen);
+ MSub(mF,'Fichiers re~cents',mnRecent);
+ MAdd(mF,'Fusionner...','',cmMerge);
+ MAdd(mF,'Recharger','',cmReload);
+ MSep(mF);
+ MAdd(mF,'Enregistrer','Ctrl+S',cmSave);
+ MAdd(mF,'Enregistrer sous...','',cmSaveAs);
+ MAdd(mF,'Exporter au format JMeter (.jmx)...','',cmExportJmx);
+ MSep(mF);
+ MAdd(mF,'Afficher le plan (texte)','Ctrl+P',cmPlanText);
+ MSep(mF);
+ MAdd(mF,'Quitter','Ctrl+Q',cmQuit);
+ mnFile:=mF;
+  { Edition }
+ mE:=MNew;
+ MAdd(mE,'Annuler','Ctrl+Z',cmUndo);
+ MAdd(mE,'Re~tablir','Ctrl+Y',cmRedo);
+ MSep(mE);
+ MAdd(mE,'Couper','Ctrl+X',cmCut);
+ MAdd(mE,'Copier','Ctrl+C',cmCopy);
+ MAdd(mE,'Coller','Ctrl+V',cmPaste);
+ MAdd(mE,'Dupliquer','Ctrl+D',cmDup);
+ MAdd(mE,'Supprimer','Suppr',cmDelete);
+ MSep(mE);
+ MSub(mE,'Ajouter',mnAdd);
+ MSub(mE,'Inse~rer comme parent',mnWrap);
+ MAdd(mE,'Renommer','F2',cmRename);
+ MAdd(mE,'Activer / de~sactiver','Ctrl+T',cmToggle);
+ MSep(mE);
+ MAdd(mE,'Monter','Ctrl+Haut',cmMoveUp);
+ MAdd(mE,'Descendre','Ctrl+Bas',cmMoveDown);
+ MAdd(mE,'Tout de~plier','',cmExpandAll);
+ MAdd(mE,'Tout replier','',cmCollapseAll);
+  { Rechercher }
+ mS:=MNew;
+ MAdd(mS,'Rechercher...','Ctrl+F',cmFind);
+ MAdd(mS,'Suivant','F3',cmFindNext);
+ MAdd(mS,'Remplacer...','Ctrl+H',cmReplace);
+ MSep(mS);
+ MAdd(mS,'Effacer la recherche','',cmClearFind);
+  { Execution }
+ mR:=MNew;
+ MAdd(mR,'De~marrer','Ctrl+R',cmStart);
+ MAdd(mR,'De~marrer sans pauses','F6',cmStartNoPause);
+ MAdd(mR,'Valider (1 unite~, 1 ite~ration)','F7',cmValidate);
+ MAdd(mR,'De~marrer le groupe se~lectionne~','',cmStartGroup);
+ MSep(mR);
+ MAdd(mR,'Arre^ter','E~chap',cmStop);
+ MAdd(mR,'Arre^t imme~diat','',cmShutdown);
+ MSep(mR);
+ MAdd(mR,'Effacer les re~sultats','Ctrl+E',cmClear);
+ MAdd(mR,'Parame`tres d''exe~cution...','',cmOverrides);
+ MAdd(mR,'Ve~rifier le plan','',cmCheckPlan);
+  { Resultats }
+ mRes:=MNew;
+ MAdd(mRes,'Graphiques (plein e~cran)','Ctrl+G',cmCharts);
+ MAdd(mRes,'Rapport de synthe`se (texte)','',cmTextReport);
+ MAdd(mRes,'Journal d''exe~cution','Ctrl+L',cmLog);
+ MSep(mRes);
+ MAdd(mRes,'Ge~ne~rer le tableau de bord HTML...','',cmHtml);
+ MAdd(mRes,'Exporter le rapport agre~ge~ (CSV)...','',cmExportCsv);
+ MAdd(mRes,'Charger un fichier de re~sultats (JTL)...','',cmLoadJtl);
+  { Options }
+ mO:=MNew;
+ MAdd(mO,'Pre~fe~rences...','',cmPrefs);
+ MSep(mO);
+ MAdd(mO,'Barre d''outils','',cmOptToolbar);
+ MAdd(mO,'Ouvrir le rapport HTML apre`s le test','',cmOptOpenHtml);
+ MAdd(mO,'Conserver le corps des re~ponses','',cmOptKeepBody);
+ MAdd(mO,'Confirmer les suppressions','',cmOptConfirm);
+  { Outils }
+ mT:=MNew;
+ MAdd(mT,'Assistant de fonctions...','',cmFunctions);
+ MAdd(mT,'Assistant de test d''URL...','',cmWizard);
+ MAdd(mT,'Plan d''exemple comple`te','',cmSamplePlan);
+ MSep(mT);
+ MAdd(mT,'Exporter au format JMeter (.jmx)...','',cmExportJmx);
+  { Aide }
+ mH:=MNew;
+ MAdd(mH,'Aide','F1',cmHelp);
+ MAdd(mH,'Raccourcis clavier','',cmKeys);
+ MAdd(mH,'Options de la ligne de commande','',cmCmdLine);
+ MSep(mH);
+ MAdd(mH,'Site Web de PMETER','',cmWeb);
+ MAdd(mH,'A` propos de PMETER...','',cmAbout);
+ MBarAdd('Fichier',mF);
+ MBarAdd('E~dition',mE);
+ MBarAdd('Rechercher',mS);
+ MBarAdd('Exe~cution',mR);
+ MBarAdd('Re~sultats',mRes);
+ MBarAdd('Options',mO);
+ MBarAdd('Outils',mT);
+ MBarAdd('Aide',mH);
+  { Fonctions (insertion dans un champ) }
+ mnFunc:=MNew;
+ For I:=1 to MaxFuncs do MAdd(mnFunc,FuncText[I],'',cmFunc+I);
+  { Zone des menus dynamiques }
+ MDynBase:=MItemN;
+ mnCtx:=MenuN+1;
+ MenuN:=mnCtx;
+ MFirst[mnCtx]:=MItemN+1;
+ MCount[mnCtx]:=0;
+End;
+
+{ -------------------------------------------------------------------
+  Interface graphique : formulaires (panneau des proprietes et boites
+  de dialogue). Les valeurs sont lues et ecrites directement dans les
+  proprietes d'un noeud de l'arbre.
+  ------------------------------------------------------------------- }
+
+Const
+ fkText=1;
+ fkNum=2;
+ fkCheck=3;
+ fkCombo=4;
+ fkMemo=5;
+ fkFile=6;
+ fkNote=7;
+ fkButton=8;
+ fkInf=9;          { Case "Infini" (LOOPS/COUNT) }
+ MaxFields=24;
+ MaxMemo=250;
+ frNone=0;         { Resultats de GFormKey / GFormMouse }
+ frDone=1;
+ frAccept=2;
+ frCmd=10000;      { frCmd + commande d'un bouton }
+
+Type
+ TNoteLines=Array[0..15] of String[100];
+ TField=Record
+  Kind:Byte;
+  Lbl:String[60];
+  Key:String[16];
+  Opts:String;
+  X,Y,W,H:Integer;
+ End;
+ PForm=^TForm;
+ TForm=Record
+  Node:PGNode;
+  N:Integer;
+  F:Array[1..MaxFields] of TField;
+  Focus:Integer;
+  X1,Y1,X2,Y2:Integer;
+  LW:Integer;
+  Bottom:Integer;
+ End;
+
+Var
+ PanelForm,DlgForm:PForm;
+ EdForm:PForm;
+ EdIdx:Integer;
+ EdBuf:String;
+ EdPos,EdOfs,EdAnc:Integer;
+ MemoL:Array[1..MaxMemo] of PStr;
+ MemoN,MRow,MCol,MTop,MSelA,MSelB:Integer;
+ GListCur:Integer;
+
+Procedure GBeforeChange(F:PForm);Forward;
+Procedure GAfterChange(F:PForm;I:Integer);Forward;
+Function GFileDialog(Const Title,Filter:String;Save:Boolean;Var Name:String):Boolean;Forward;
+
+Procedure GFormReset(F:PForm;Node:PGNode);
+Begin
+ F^.Node:=Node;
+ F^.N:=0;
+ F^.Focus:=0;
+ F^.Bottom:=0;
+End;
+
+Procedure GAddField(F:PForm;Kind:Byte;Const Lbl,Key,Opts:String);
+Begin
+ If F^.N>=MaxFields Then Exit;
+ Inc(F^.N);
+ F^.F[F^.N].Kind:=Kind;
+ F^.F[F^.N].Lbl:=Lbl;
+ F^.F[F^.N].Key:=Key;
+ F^.F[F^.N].Opts:=Opts;
+End;
+
+Function ComboVal(Const Opts:String;I:Integer):String;
+Var
+ A,B:String;
+Begin
+ If SplitAt(FieldOf(Opts,'|',I),'=',A,B)Then ComboVal:=A
+                                        Else ComboVal:=FieldOf(Opts,'|',I);
+End;
+
+Function ComboLbl(Const Opts:String;I:Integer):String;
+Var
+ A,B:String;
+Begin
+ If SplitAt(FieldOf(Opts,'|',I),'=',A,B)Then ComboLbl:=B
+                                        Else ComboLbl:=FieldOf(Opts,'|',I);
+End;
+
+Function ComboIndex(Const Opts,V:String):Integer;
+Var
+ I:Integer;
+Begin
+ ComboIndex:=0;
+ For I:=1 to FieldCount(Opts,'|')do If UpStr(ComboVal(Opts,I))=UpStr(V)Then Begin
+  ComboIndex:=I;
+  Exit;
+ End;
+End;
+
+Function FIsInf(Const V:String):Boolean;
+Var
+ A:String;
+Begin
+ A:=UpStr(Trim(V));
+ FIsInf:=(A='INFINITE')or(A='FOREVER')or(A='-1');
+End;
+
+Function FChecked(F:PForm;I:Integer):Boolean;
+Var
+ V:String;
+Begin
+ V:=GGet(F^.Node,F^.F[I].Key);
+ If F^.F[I].Kind=fkInf Then FChecked:=FIsInf(V) Else
+ If V=''Then FChecked:=F^.F[I].Opts='1'
+        Else FChecked:=StrToBool(V,F^.F[I].Opts='1');
+End;
+
+Function FFocusable(F:PForm;I:Integer):Boolean;
+Begin
+ FFocusable:=F^.F[I].Kind<>fkNote;
+End;
+
+Function FIsEdit(F:PForm;I:Integer):Boolean;
+Begin
+ FIsEdit:=F^.F[I].Kind in[fkText,fkNum,fkFile];
+End;
+
+ { Nombre de lignes d'une note une fois coupee a la largeur W }
+Function NoteLines(Const S:String;W:Integer;Var Lines:TNoteLines):Integer;
+Var
+ N,C,P:Integer;
+ T:String;
+Begin
+ N:=0;
+ C:=W div 8;
+ If C<10 Then C:=10;
+ T:=S;
+ While(T<>'')and(N<=15)do Begin
+  P:=Pos('|',T);
+  If(P>0)and(P<=C+1)Then Begin
+   Lines[N]:=Copy(T,1,P-1);
+   Delete(T,1,P);
+  End
+   Else
+  If Length(T)<=C Then Begin
+   Lines[N]:=T;
+   T:='';
+  End
+   Else
+  Begin
+   P:=C;
+   While(P>1)and(T[P]<>' ')do Dec(P);
+   If P<=1 Then P:=C;
+   Lines[N]:=Copy(T,1,P);
+   Delete(T,1,P);
+  End;
+  Inc(N);
+ End;
+ NoteLines:=N;
+End;
+
+Procedure GFormLayout(F:PForm;X1,Y1,X2,Y2:Integer);
+Var
+ I,CY,L,BX,Rows,Pass,Over:Integer;
+ Lines:TNoteLines;
+ PrevBtn,CkLeft:Boolean;
+Begin
+ F^.X1:=X1;
+ F^.Y1:=Y1;
+ F^.X2:=X2;
+ F^.Y2:=Y2;
+ L:=0;
+ For I:=1 to F^.N do If F^.F[I].Kind in[fkText,fkNum,fkCombo,fkMemo,fkFile]Then
+  If Length(Fr(F^.F[I].Lbl))>L Then L:=Length(Fr(F^.F[I].Lbl));
+ F^.LW:=L*8;
+ If F^.LW>(X2-X1)*11 div 20 Then F^.LW:=(X2-X1)*11 div 20;
+ If F^.LW>X2-X1-176 Then F^.LW:=X2-X1-176;
+  { Cases a cocher alignees sur les champs, ou toutes a gauche si l'une
+    d'elles ne tient pas dans la colonne des champs }
+ CkLeft:=False;
+ For I:=1 to F^.N do If F^.F[I].Kind in[fkCheck,fkInf]Then
+  If X1+F^.LW+12+Length(Fr(F^.F[I].Lbl))*8+24>X2-8 Then CkLeft:=True;
+ If F^.LW<40 Then F^.LW:=40;
+ Over:=0;
+ For Pass:=1 to 2 do Begin
+  CY:=Y1+6;
+  BX:=0;
+  PrevBtn:=False;
+  For I:=1 to F^.N do With F^.F[I] do Begin
+   If(Kind<>fkButton)and PrevBtn Then Begin
+    Inc(CY,26);
+    PrevBtn:=False;
+   End;
+   Case Kind of
+    fkNote:Begin
+     X:=X1+8;
+     W:=X2-X1-16;
+     H:=NoteLines(Fr(Opts),W,Lines)*11;
+    End;
+    fkCheck,fkInf:Begin
+     If CkLeft Then X:=X1+8
+               Else X:=X1+F^.LW+12;
+     W:=X2-8-X;
+     H:=12;
+    End;
+    fkButton:Begin
+     W:=Length(Fr(Lbl))*8+20;
+     H:=20;
+     If PrevBtn and(BX+W<X2-4)Then X:=BX
+                              Else Begin
+      If PrevBtn Then Inc(CY,26);
+      X:=X1+8;
+     End;
+     BX:=X+W+8;
+     PrevBtn:=True;
+    End;
+    fkMemo:Begin
+     Rows:=StrToLong(Opts,4);
+     If(Pass=2)and(Over>0)Then Begin
+      Rows:=Rows-(Over+11)div 12;
+      If Rows<2 Then Rows:=2;
+     End;
+     X:=X1+F^.LW+12;
+     W:=X2-8-X;
+     H:=Rows*12+4;
+    End;
+    Else Begin
+     X:=X1+F^.LW+12;
+     W:=X2-8-X;
+     If Kind=fkFile Then Dec(W,26);
+     If(Kind=fkCombo)and(W>320)Then W:=320;
+     H:=16;
+    End;
+   End;
+   F^.F[I].Y:=CY;
+   If Kind<>fkButton Then Inc(CY,H+6);
+  End;
+  If PrevBtn Then Inc(CY,26);
+  F^.Bottom:=CY;
+  Over:=CY-Y2;
+  If Over<=0 Then Break;
+ End;
+End;
+
+{ --- Valeurs ---------------------------------------------------------- }
+
+Function FValue(F:PForm;I:Integer):String;
+Begin
+ FValue:=GGet(F^.Node,F^.F[I].Key);
+End;
+
+Procedure FSetValue(F:PForm;I:Integer;Const V:String);
+Begin
+ If GHas(F^.Node,F^.F[I].Key)and(FValue(F,I)=V)Then Exit;
+ GBeforeChange(F);
+ GSet(F^.Node,F^.F[I].Key,V);
+ GAfterChange(F,I);
+End;
+
+ { Ligne N (1..) d'un champ multiligne lu dans le noeud }
+Function FMemoLine(F:PForm;I,N:Integer):String;
+Var
+ P:PItem;
+ C:Integer;
+Begin
+ FMemoLine:='';
+ C:=0;
+ P:=F^.Node^.Props;
+ While P<>NIL do Begin
+  If PS(P^.A)=F^.F[I].Key Then Begin
+   Inc(C);
+   If C=N Then Begin
+    If P^.Off Then FMemoLine:='-'+PS(P^.B)
+              Else FMemoLine:=PS(P^.B);
+    Exit;
+   End;
+  End;
+  P:=P^.Next;
+ End;
+End;
+
+Procedure MemoFree;
+Var
+ I:Integer;
+Begin
+ For I:=1 to MemoN do FreePStr(MemoL[I]);
+ MemoN:=0;
+End;
+
+Procedure MemoLoad(F:PForm;I:Integer);
+Var
+ P:PItem;
+Begin
+ MemoFree;
+ P:=F^.Node^.Props;
+ While(P<>NIL)and(MemoN<MaxMemo)do Begin
+  If PS(P^.A)=F^.F[I].Key Then Begin
+   Inc(MemoN);
+   If P^.Off Then MemoL[MemoN]:=NewPStr('-'+PS(P^.B))
+             Else MemoL[MemoN]:=NewPStr(PS(P^.B));
+  End;
+  P:=P^.Next;
+ End;
+ If MemoN=0 Then Begin
+  MemoN:=1;
+  MemoL[1]:=NewPStr('');
+ End;
+ MRow:=1;
+ MCol:=0;
+ MTop:=1;
+ MSelA:=0;
+ MSelB:=0;
+End;
+
+Procedure MemoStore(F:PForm;I:Integer);
+Var
+ J:Integer;
+ S:String;
+Begin
+ GBeforeChange(F);
+ GDelKey(F^.Node,F^.F[I].Key);
+ For J:=1 to MemoN do Begin
+  S:=PS(MemoL[J]);
+  If Trim(S)<>''Then Begin
+   If S[1]='-'Then GAddProp(F^.Node,F^.F[I].Key,Copy(S,2,255),True)
+              Else GAddProp(F^.Node,F^.F[I].Key,S,False);
+  End;
+ End;
+ GAfterChange(F,I);
+End;
+
+{ --- Dessin ----------------------------------------------------------- }
+
+Function MemoRows(F:PForm;I:Integer):Integer;
+Begin
+ MemoRows:=(F^.F[I].H-4)div 12;
+End;
+
+Function FMemoCount(F:PForm;I:Integer):Integer;
+Begin
+ If(EdForm=F)and(EdIdx=I)Then FMemoCount:=MemoN
+                         Else FMemoCount:=GCountKey(F^.Node,F^.F[I].Key);
+End;
+
+Procedure GFieldDraw(F:PForm;I:Integer);
+Var
+ S,T:String;
+ Foc:Boolean;
+ C:Byte;
+ J,K,N,R,A,B,VC,MW:Integer;
+ Lines:TNoteLines;
+Begin
+ GuBegin;
+ Foc:=(F^.Focus=I)and(EdForm=F);
+ With F^.F[I] do Begin
+  If Kind in[fkText,fkNum,fkCombo,fkMemo,fkFile]Then Begin
+   GuBar(F^.X1+4,Y,X-2,Y+H,ucLight);
+   GuTextFit(F^.X1+8,Y+4,F^.LW+2,Fr(Lbl),ucBlack);
+  End;
+  Case Kind of
+   fkNote:Begin
+    GuBar(X,Y,X+W,Y+H,ucLight);
+    N:=NoteLines(Fr(Opts),W,Lines);
+    For J:=0 to N-1 do GuText(X,Y+J*11+1,Lines[J],ucBlue);
+   End;
+   fkCheck,fkInf:Begin
+    GuBar(X-2,Y-2,X+W,Y+H+1,ucLight);
+    GuCheckBox(X,Y+1,FChecked(F,I),True);
+    GuTextFit(X+16,Y+2,W-18,Fr(Lbl),ucBlack);
+    If Foc Then Begin
+     SetLineStyle(DottedLn,0,NormWidth);
+     GuRect(X+13,Y-1,X+18+Length(Fr(Lbl))*8,Y+11,ucBlack);
+     SetLineStyle(SolidLn,0,NormWidth);
+    End;
+   End;
+   fkButton:Begin
+    GuButton(X,Y,X+W,Y+H,Fr(Lbl),False,True);
+    If Foc Then Begin
+     SetLineStyle(DottedLn,0,NormWidth);
+     GuRect(X+3,Y+3,X+W-3,Y+H-3,ucBlack);
+     SetLineStyle(SolidLn,0,NormWidth);
+    End;
+   End;
+   fkCombo:Begin
+    GuField(X,Y,X+W,Y+H,ucWhite);
+    K:=ComboIndex(Opts,FValue(F,I));
+    If K=0 Then Begin
+     If FValue(F,I)=''Then K:=1;
+    End;
+    If K>0 Then S:=Fr(ComboLbl(Opts,K))
+           Else S:=FValue(F,I);
+    If Foc Then Begin
+     GuBar(X+2,Y+2,X+W-18,Y+H-2,ucBlue);
+     GuTextFit(X+4,Y+4,W-24,S,ucWhite);
+    End
+     Else
+    GuTextFit(X+4,Y+4,W-24,S,ucBlack);
+    GuButton(X+W-15,Y,X+W,Y+H,'',False,True);
+    GuArrow(X+W-7,Y+8,0,ucBlack);
+   End;
+   fkText,fkNum,fkFile:Begin
+    GuField(X,Y,X+W,Y+H,ucWhite);
+    VC:=(W-6)div 8;
+    If Foc Then S:=EdBuf
+           Else S:=FValue(F,I);
+    If Foc Then Begin
+     If(EdAnc>=0)and(EdAnc<>EdPos)Then Begin
+      A:=MinL(EdAnc,EdPos)-EdOfs;
+      B:=MaxL(EdAnc,EdPos)-EdOfs;
+      If A<0 Then A:=0;
+      If B>VC Then B:=VC;
+      If B>A Then GuBar(X+3+A*8,Y+2,X+2+B*8,Y+H-2,ucLCyan);
+     End;
+     GuText(X+3,Y+4,Copy(S,EdOfs+1,VC),ucBlack);
+     GuLine(X+3+(EdPos-EdOfs)*8,Y+2,X+3+(EdPos-EdOfs)*8,Y+H-2,ucBlack);
+    End
+     Else
+    GuText(X+3,Y+4,Copy(S,1,VC),ucBlack);
+    If Kind=fkFile Then Begin
+     GuButton(X+W+4,Y-1,X+W+24,Y+H+1,'...',False,True);
+    End;
+   End;
+   fkMemo:Begin
+    GuField(X,Y,X+W,Y+H,ucWhite);
+    R:=MemoRows(F,I);
+    N:=FMemoCount(F,I);
+    MW:=W;
+    If N>R Then Dec(MW,12);
+    VC:=(MW-6)div 8;
+    If Not Foc Then Begin
+     For J:=1 to MinL(N,R)do Begin
+      T:=FMemoLine(F,I,J);
+      If(T<>'')and(T[1]='-')Then C:=ucDark
+                            Else C:=ucBlack;
+      GuText(X+3,Y+3+(J-1)*12,Copy(T,1,VC),C);
+     End;
+     If N>R Then GuScrollBar(X+MW,Y,X+W,Y+H,0,R,N);
+    End
+     Else
+    Begin
+     For J:=MTop to MinL(MemoN,MTop+R-1)do Begin
+      T:=PS(MemoL[J]);
+      K:=Y+3+(J-MTop)*12;
+      If(MSelA>0)and(J>=MinL(MSelA,MSelB))and(J<=MaxL(MSelA,MSelB))Then Begin
+       GuBar(X+2,K-1,X+MW-2,K+9,ucBlue);
+       C:=ucWhite;
+      End
+       Else
+      If(T<>'')and(T[1]='-')Then C:=ucDark
+                            Else C:=ucBlack;
+      A:=0;
+      If MCol>VC-1 Then A:=MCol-VC+1;
+      If J=MRow Then GuText(X+3,K,Copy(T,A+1,VC),C)
+                Else GuText(X+3,K,Copy(T,1,VC),C);
+      If J=MRow Then GuLine(X+3+(MCol-A)*8,K-1,X+3+(MCol-A)*8,K+9,ucBlack);
+     End;
+     If MemoN>R Then GuScrollBar(X+MW,Y,X+W,Y+H,MTop-1,R,MemoN);
+    End;
+   End;
+  End;
+ End;
+ GuEnd;
+End;
+
+Procedure GFormDraw(F:PForm);
+Var
+ I:Integer;
+Begin
+ GuBegin;
+ For I:=1 to F^.N do GFieldDraw(F,I);
+ GuEnd;
+End;
+
+{ --- Focus ------------------------------------------------------------ }
+
+Procedure EdEnsure;
+Var
+ VC:Integer;
+Begin
+ If(EdForm=NIL)or(EdIdx<1)Then Exit;
+ VC:=(EdForm^.F[EdIdx].W-6)div 8;
+ If VC<1 Then VC:=1;
+ If EdPos<0 Then EdPos:=0;
+ If EdPos>Length(EdBuf)Then EdPos:=Length(EdBuf);
+ If EdPos<EdOfs Then EdOfs:=EdPos;
+ If EdPos>EdOfs+VC-1 Then EdOfs:=EdPos-VC+1;
+ If EdOfs<0 Then EdOfs:=0;
+End;
+
+Procedure GFormFocus(F:PForm;I:Integer);
+Var
+ Old:Integer;
+Begin
+ Old:=F^.Focus;
+ If(EdForm=F)and(Old=I)Then Exit;
+ F^.Focus:=I;
+ EdForm:=F;
+ EdIdx:=I;
+ EdAnc:=-1;
+ If(I>0)and FIsEdit(F,I)Then Begin
+  EdBuf:=FValue(F,I);
+  EdPos:=Length(EdBuf);
+  EdOfs:=0;
+  EdEnsure;
+ End;
+ If(I>0)and(F^.F[I].Kind=fkMemo)Then MemoLoad(F,I);
+ If(Old>0)and(Old<=F^.N)Then GFieldDraw(F,Old);
+ If I>0 Then GFieldDraw(F,I);
+End;
+
+ { Retire le focus du formulaire }
+Procedure GFormBlur(F:PForm);
+Var
+ Old:Integer;
+Begin
+ Old:=F^.Focus;
+ F^.Focus:=0;
+ If EdForm=F Then Begin
+  EdForm:=NIL;
+  EdIdx:=0;
+ End;
+ If(Old>0)and(Old<=F^.N)Then GFieldDraw(F,Old);
+End;
+
+ { Champ suivant (Dir = 1) ou precedent (Dir = -1). Retourne False
+   lorsque l'on sort du formulaire. }
+Function GFormNext(F:PForm;Dir:Integer):Boolean;
+Var
+ I:Integer;
+Begin
+ GFormNext:=False;
+ I:=F^.Focus;
+ If(I=0)and(Dir<0)Then I:=F^.N+1;
+ Repeat
+  Inc(I,Dir);
+  If(I<1)or(I>F^.N)Then Exit;
+ Until FFocusable(F,I);
+ GFormFocus(F,I);
+ GFormNext:=True;
+End;
+
+{ --- Edition ---------------------------------------------------------- }
+
+Procedure EdCommit;
+Begin
+ If(EdForm=NIL)or(EdIdx<1)Then Exit;
+ If FIsEdit(EdForm,EdIdx)Then FSetValue(EdForm,EdIdx,EdBuf);
+End;
+
+Function EdSelText:String;
+Begin
+ If(EdAnc<0)or(EdAnc=EdPos)Then EdSelText:=''
+  Else EdSelText:=Copy(EdBuf,MinL(EdAnc,EdPos)+1,Abs(EdAnc-EdPos));
+End;
+
+Procedure EdDelSel;
+Var
+ A:Integer;
+Begin
+ If(EdAnc<0)or(EdAnc=EdPos)Then Begin
+  EdAnc:=-1;
+  Exit;
+ End;
+ A:=MinL(EdAnc,EdPos);
+ Delete(EdBuf,A+1,Abs(EdAnc-EdPos));
+ EdPos:=A;
+ EdAnc:=-1;
+End;
+
+Procedure EdInsert(Const S:String);
+Var
+ T,U:String;
+ I:Integer;
+Begin
+ EdDelSel;
+ T:='';
+ For I:=1 to Length(S)do If S[I]>=' 'Then T:=T+S[I];
+ If(EdForm<>NIL)and(EdForm^.F[EdIdx].Kind=fkNum)Then Begin
+  U:=T;
+  T:='';
+  For I:=1 to Length(U)do If U[I]in['0'..'9','-','.']Then T:=T+U[I];
+ End;
+ If Length(EdBuf)+Length(T)>255 Then T:=Copy(T,1,255-Length(EdBuf));
+ Insert(T,EdBuf,EdPos+1);
+ Inc(EdPos,Length(T));
+End;
+
+ { Memo : insertion de texte a la position du curseur }
+Procedure MemoSetLine(N:Integer;Const S:String);
+Begin
+ SetPStr(MemoL[N],S);
+ If MemoL[N]=NIL Then MemoL[N]:=NewPStr('');
+End;
+
+Procedure MemoInsertLine(At:Integer;Const S:String);
+Var
+ J:Integer;
+Begin
+ If MemoN>=MaxMemo Then Exit;
+ For J:=MemoN downto At do MemoL[J+1]:=MemoL[J];
+ MemoL[At]:=NewPStr(S);
+ Inc(MemoN);
+End;
+
+Procedure MemoDeleteLine(At:Integer);
+Var
+ J:Integer;
+Begin
+ If(At<1)or(At>MemoN)Then Exit;
+ FreePStr(MemoL[At]);
+ For J:=At to MemoN-1 do MemoL[J]:=MemoL[J+1];
+ Dec(MemoN);
+ If MemoN=0 Then Begin
+  MemoN:=1;
+  MemoL[1]:=NewPStr('');
+ End;
+ If MRow>MemoN Then MRow:=MemoN;
+End;
+
+Procedure MemoEnsure(F:PForm;I:Integer);
+Var
+ R:Integer;
+Begin
+ R:=MemoRows(F,I);
+ If MRow<1 Then MRow:=1;
+ If MRow>MemoN Then MRow:=MemoN;
+ If MCol>Length(PS(MemoL[MRow]))Then MCol:=Length(PS(MemoL[MRow]));
+ If MCol<0 Then MCol:=0;
+ If MRow<MTop Then MTop:=MRow;
+ If MRow>MTop+R-1 Then MTop:=MRow-R+1;
+ If MTop<1 Then MTop:=1;
+End;
+
+Procedure MemoCopySel(Cut:Boolean);
+Var
+ L:PItem;
+ A,B,J:Integer;
+Begin
+ If MSelA>0 Then Begin
+  A:=MinL(MSelA,MSelB);
+  B:=MaxL(MSelA,MSelB);
+ End
+  Else
+ Begin
+  A:=MRow;
+  B:=MRow;
+ End;
+ L:=NIL;
+ For J:=A to B do AddItem(L,0,PS(MemoL[J]),'','','',0);
+ ClipSetLines(L);
+ FreeItems(L);
+ If Cut Then Begin
+  For J:=B downto A do MemoDeleteLine(J);
+  MRow:=A;
+  MCol:=0;
+  MSelA:=0;
+ End;
+End;
+
+Procedure MemoPaste;
+Var
+ P:PItem;
+ S,T:String;
+ N:Integer;
+Begin
+ ClipRefresh;
+ If GuClip=NIL Then Exit;
+ MSelA:=0;
+ If GuClip^.Next=NIL Then Begin
+  S:=PS(MemoL[MRow]);
+  T:=PS(GuClip^.A);
+  If Length(S)+Length(T)>255 Then T:=Copy(T,1,255-Length(S));
+  Insert(T,S,MCol+1);
+  MemoSetLine(MRow,S);
+  Inc(MCol,Length(T));
+  Exit;
+ End;
+ If(MCol=0)or(PS(MemoL[MRow])='')Then N:=MRow
+                                 Else N:=MRow+1;
+ If(PS(MemoL[MRow])='')Then MemoDeleteLine(MRow);
+ P:=GuClip;
+ While P<>NIL do Begin
+  MemoInsertLine(N,PS(P^.A));
+  Inc(N);
+  P:=P^.Next;
+ End;
+ MRow:=N-1;
+ If MRow<1 Then MRow:=1;
+ MCol:=Length(PS(MemoL[MRow]));
+End;
+
+Function MemoKey(F:PForm;I:Integer;K:Word;Sh:Byte):Integer;
+Var
+ S,T:String;
+ Changed:Boolean;
+ R:Integer;
+Begin
+ MemoKey:=frDone;
+ Changed:=False;
+ R:=MemoRows(F,I);
+ S:=PS(MemoL[MRow]);
+ If(Sh and ssShift)<>0 Then Begin
+  If(K=kbUp)or(K=kbDown)Then Begin
+   If MSelA=0 Then Begin
+    MSelA:=MRow;
+    MSelB:=MRow;
+   End;
+   If K=kbUp Then Dec(MRow)
+             Else Inc(MRow);
+   MemoEnsure(F,I);
+   MSelB:=MRow;
+   GFieldDraw(F,I);
+   Exit;
+  End;
+ End;
+ Case K of
+  kbUp:Dec(MRow);
+  kbDown:Inc(MRow);
+  kbLeft:If MCol>0 Then Dec(MCol)
+          Else If MRow>1 Then Begin
+           Dec(MRow);
+           MCol:=255;
+          End;
+  kbRight:If MCol<Length(S)Then Inc(MCol)
+           Else If MRow<MemoN Then Begin
+            Inc(MRow);
+            MCol:=0;
+           End;
+  kbHome:MCol:=0;
+  kbEnd:MCol:=Length(S);
+  kbPgUp:Dec(MRow,R-1);
+  kbPgDn:Inc(MRow,R-1);
+  kbCtrlHome:Begin
+   MRow:=1;
+   MCol:=0;
+  End;
+  kbCtrlEnd:Begin
+   MRow:=MemoN;
+   MCol:=255;
+  End;
+  kbEnter:Begin
+   MemoSetLine(MRow,Copy(S,1,MCol));
+   MemoInsertLine(MRow+1,Copy(S,MCol+1,255));
+   Inc(MRow);
+   MCol:=0;
+   Changed:=True;
+  End;
+  kbBack:Begin
+   If MSelA>0 Then Begin
+    MemoCopySel(True);
+    ClipRefresh;
+   End
+    Else
+   If MCol>0 Then Begin
+    Delete(S,MCol,1);
+    MemoSetLine(MRow,S);
+    Dec(MCol);
+   End
+    Else
+   If MRow>1 Then Begin
+    T:=PS(MemoL[MRow-1]);
+    MCol:=Length(T);
+    MemoSetLine(MRow-1,Copy(T+S,1,255));
+    MemoDeleteLine(MRow);
+    MRow:=MRow-1;
+   End;
+   Changed:=True;
+  End;
+  kbDel:Begin
+   If(Sh and ssShift)<>0 Then MemoCopySel(True) Else
+   If MSelA>0 Then Begin
+    MemoCopySel(True);
+   End
+    Else
+   If MCol<Length(S)Then Begin
+    Delete(S,MCol+1,1);
+    MemoSetLine(MRow,S);
+   End
+    Else
+   If MRow<MemoN Then Begin
+    MemoSetLine(MRow,Copy(S+PS(MemoL[MRow+1]),1,255));
+    MemoDeleteLine(MRow+1);
+   End;
+   Changed:=True;
+  End;
+  1:Begin
+   MSelA:=1;
+   MSelB:=MemoN;
+  End;
+  3:MemoCopySel(False);
+  24:Begin
+   MemoCopySel(True);
+   Changed:=True;
+  End;
+  22:Begin
+   MemoPaste;
+   Changed:=True;
+  End;
+  25:Begin
+   MemoDeleteLine(MRow);
+   Changed:=True;
+  End;
+  kbIns:If(Sh and ssCtrl)<>0 Then MemoCopySel(False) Else
+        If(Sh and ssShift)<>0 Then Begin
+         MemoPaste;
+         Changed:=True;
+        End;
+  Else If(K>=32)and(K<256)Then Begin
+   If Length(S)<255 Then Begin
+    Insert(Chr(K),S,MCol+1);
+    MemoSetLine(MRow,S);
+    Inc(MCol);
+    Changed:=True;
+   End;
+  End
+   Else
+  Begin
+   MemoKey:=frNone;
+   Exit;
+  End;
+ End;
+ If Not(K in[1,3])Then MSelA:=0;
+ MemoEnsure(F,I);
+ If Changed Then MemoStore(F,I);
+ GFieldDraw(F,I);
+End;
+
+ { Liste deroulante : ouvre la liste des choix }
+Procedure ComboOpen(F:PForm;I:Integer);
+Var
+ M,J:Integer;
+ R:LongInt;
+Begin
+ M:=MDyn;
+ For J:=1 to FieldCount(F^.F[I].Opts,'|')do MAdd(M,ComboLbl(F^.F[I].Opts,J),'',cmItem+J);
+ GListCur:=ComboIndex(F^.F[I].Opts,FValue(F,I));
+ R:=GPopup(M,F^.F[I].X,F^.F[I].Y+F^.F[I].H+2,0);
+ GListCur:=0;
+ If R>cmItem Then FSetValue(F,I,ComboVal(F^.F[I].Opts,R-cmItem));
+ GFieldDraw(F,I);
+End;
+
+Procedure ComboStep(F:PForm;I,D:Integer);
+Var
+ K,N:Integer;
+Begin
+ N:=FieldCount(F^.F[I].Opts,'|');
+ K:=ComboIndex(F^.F[I].Opts,FValue(F,I))+D;
+ If K<1 Then K:=1;
+ If K>N Then K:=N;
+ FSetValue(F,I,ComboVal(F^.F[I].Opts,K));
+ GFieldDraw(F,I);
+End;
+
+Procedure CheckToggle(F:PForm;I:Integer);
+Begin
+ If F^.F[I].Kind=fkInf Then Begin
+  If FChecked(F,I)Then FSetValue(F,I,'1')
+                  Else FSetValue(F,I,'INFINITE');
+ End
+  Else
+ FSetValue(F,I,BoolStr(Not FChecked(F,I)));
+ GFieldDraw(F,I);
+End;
+
+Procedure FileBrowse(F:PForm;I:Integer);
+Var
+ S,Flt:String;
+ Save:Boolean;
+Begin
+ S:=FValue(F,I);
+ Flt:=F^.F[I].Opts;
+ Save:=(Flt<>'')and(Flt[1]='>');
+ If Save Then Delete(Flt,1,1);
+ If GFileDialog(F^.F[I].Lbl,Flt,Save,S)Then Begin
+  FSetValue(F,I,S);
+  If(F^.Focus=I)and(EdForm=F)Then Begin
+   EdBuf:=S;
+   EdPos:=Length(S);
+   EdAnc:=-1;
+   EdEnsure;
+  End;
+ End;
+ GRedrawAll;
+End;
+
+ { Commandes d'edition sur le champ actif (couper, copier, coller...) }
+Function GFieldCmd(Cmd:Word):Boolean;
+Var
+ F:PForm;
+ I:Integer;
+Begin
+ GFieldCmd:=False;
+ F:=EdForm;
+ If(F=NIL)or(EdIdx<1)or(F^.Focus<>EdIdx)Then Exit;
+ I:=EdIdx;
+ If F^.F[I].Kind=fkMemo Then Begin
+  GFieldCmd:=True;
+  Case Cmd of
+   cmFCut,cmCut:MemoKey(F,I,24,0);
+   cmFCopy,cmCopy:MemoKey(F,I,3,0);
+   cmFPaste,cmPaste:MemoKey(F,I,22,0);
+   cmFSelAll,cmSelAll:MemoKey(F,I,1,0);
+   cmFClear,cmDelete:Begin
+    MSelA:=1;
+    MSelB:=MemoN;
+    MemoKey(F,I,24,0);
+   End;
+   Else GFieldCmd:=False;
+  End;
+  Exit;
+ End;
+ If Not FIsEdit(F,I)Then Exit;
+ GFieldCmd:=True;
+ Case Cmd of
+  cmFCut,cmCut:Begin
+   If EdSelText=''Then Begin
+    EdAnc:=0;
+    EdPos:=Length(EdBuf);
+   End;
+   ClipSetStr(EdSelText);
+   EdDelSel;
+  End;
+  cmFCopy,cmCopy:If EdSelText=''Then ClipSetStr(EdBuf)
+                                Else ClipSetStr(EdSelText);
+  cmFPaste,cmPaste:EdInsert(ClipStr);
+  cmFSelAll,cmSelAll:Begin
+   EdAnc:=0;
+   EdPos:=Length(EdBuf);
+  End;
+  cmFClear:Begin
+   EdBuf:='';
+   EdPos:=0;
+   EdAnc:=-1;
+  End;
+  cmDelete:Begin
+   If EdSelText<>''Then EdDelSel
+                   Else Delete(EdBuf,EdPos+1,1);
+  End;
+  Else GFieldCmd:=False;
+ End;
+ EdEnsure;
+ EdCommit;
+ GFieldDraw(F,I);
+End;
+
+ { Insertion d'un texte (fonction, variable) dans le champ actif }
+Function GFieldInsert(Const S:String):Boolean;
+Var
+ F:PForm;
+ I:Integer;
+ T:String;
+Begin
+ GFieldInsert:=False;
+ F:=EdForm;
+ If(F=NIL)or(EdIdx<1)Then Exit;
+ I:=EdIdx;
+ If FIsEdit(F,I)Then Begin
+  EdInsert(S);
+  EdEnsure;
+  EdCommit;
+ End
+  Else
+ If F^.F[I].Kind=fkMemo Then Begin
+  T:=PS(MemoL[MRow]);
+  Insert(S,T,MCol+1);
+  MemoSetLine(MRow,Copy(T,1,255));
+  Inc(MCol,Length(S));
+  MemoEnsure(F,I);
+  MemoStore(F,I);
+ End
+  Else
+ Exit;
+ GFieldDraw(F,I);
+ GFieldInsert:=True;
+End;
+
+Function GFormKey(F:PForm;K:Word;Sh:Byte):LongInt;
+Var
+ I,P:Integer;
+ Shift:Boolean;
+Begin
+ GFormKey:=frNone;
+ I:=F^.Focus;
+ If(I<1)or(I>F^.N)Then Exit;
+ Shift:=(Sh and ssShift)<>0;
+ GFormKey:=frDone;
+ Case F^.F[I].Kind of
+  fkMemo:GFormKey:=MemoKey(F,I,K,Sh);
+  fkCheck,fkInf:Case K of
+   32:CheckToggle(F,I);
+   kbEnter:GFormKey:=frAccept;
+   Else GFormKey:=frNone;
+  End;
+  fkButton:Case K of
+   32,kbEnter:GFormKey:=frCmd+StrToLong(F^.F[I].Opts,0);
+   Else GFormKey:=frNone;
+  End;
+  fkCombo:Case K of
+   32,kbF4:ComboOpen(F,I);
+   kbUp:ComboStep(F,I,-1);
+   kbDown:ComboStep(F,I,1);
+   kbHome:ComboStep(F,I,-100);
+   kbEnd:ComboStep(F,I,100);
+   kbEnter:GFormKey:=frAccept;
+   Else GFormKey:=frNone;
+  End;
+  fkText,fkNum,fkFile:Begin
+   Case K of
+    kbLeft,kbRight,kbHome,kbEnd,kbCtrlLeft,kbCtrlRight:Begin
+     If Shift Then Begin
+      If EdAnc<0 Then EdAnc:=EdPos;
+     End
+      Else
+     EdAnc:=-1;
+     Case K of
+      kbLeft:Dec(EdPos);
+      kbRight:Inc(EdPos);
+      kbHome:EdPos:=0;
+      kbEnd:EdPos:=Length(EdBuf);
+      kbCtrlLeft:Begin
+       P:=EdPos;
+       While(P>0)and(EdBuf[P]=' ')do Dec(P);
+       While(P>0)and(EdBuf[P]<>' ')do Dec(P);
+       EdPos:=P;
+      End;
+      kbCtrlRight:Begin
+       P:=EdPos+1;
+       While(P<=Length(EdBuf))and(EdBuf[P]<>' ')do Inc(P);
+       While(P<=Length(EdBuf))and(EdBuf[P]=' ')do Inc(P);
+       EdPos:=P-1;
+      End;
+     End;
+    End;
+    kbBack:Begin
+     If EdSelText<>''Then EdDelSel Else
+     If EdPos>0 Then Begin
+      Delete(EdBuf,EdPos,1);
+      Dec(EdPos);
+     End;
+    End;
+    kbDel:Begin
+     If Shift Then Begin
+      GFieldCmd(cmFCut);
+      Exit;
+     End;
+     If EdSelText<>''Then EdDelSel
+                     Else Delete(EdBuf,EdPos+1,1);
+    End;
+    kbIns:Begin
+     If(Sh and ssCtrl)<>0 Then GFieldCmd(cmFCopy) Else
+     If Shift Then GFieldCmd(cmFPaste);
+     Exit;
+    End;
+    1:Begin
+     GFieldCmd(cmFSelAll);
+     Exit;
+    End;
+    3:Begin
+     GFieldCmd(cmFCopy);
+     Exit;
+    End;
+    24:Begin
+     GFieldCmd(cmFCut);
+     Exit;
+    End;
+    22:Begin
+     GFieldCmd(cmFPaste);
+     Exit;
+    End;
+    kbEnter:Begin
+     GFormKey:=frAccept;
+     Exit;
+    End;
+    kbF4:If F^.F[I].Kind=fkFile Then Begin
+     FileBrowse(F,I);
+     Exit;
+    End;
+    Else If(K>=32)and(K<256)Then EdInsert(Chr(K))
+     Else
+    Begin
+     GFormKey:=frNone;
+     Exit;
+    End;
+   End;
+   EdEnsure;
+   EdCommit;
+   GFieldDraw(F,I);
+  End;
+  Else GFormKey:=frNone;
+ End;
+End;
+
+ { Champ situe sous la souris (0 = aucun) }
+Function GFormHit(F:PForm;MX,MY:Integer):Integer;
+Var
+ I:Integer;
+Begin
+ GFormHit:=0;
+ For I:=1 to F^.N do With F^.F[I] do If Kind<>fkNote Then Begin
+  If(Kind in[fkCheck,fkInf])Then Begin
+   If GuIn(MX,MY,F^.F[I].X-2,F^.F[I].Y-2,F^.F[I].X+20+Length(Fr(Lbl))*8,F^.F[I].Y+H+1)Then GFormHit:=I;
+  End
+   Else
+  If Kind=fkFile Then Begin
+   If GuIn(MX,MY,F^.F[I].X,F^.F[I].Y-1,F^.F[I].X+W+24,F^.F[I].Y+H+1)Then GFormHit:=I;
+  End
+   Else
+  If GuIn(MX,MY,F^.F[I].X,F^.F[I].Y,F^.F[I].X+W,F^.F[I].Y+H)Then GFormHit:=I;
+ End;
+End;
+
+Procedure GFieldMenu(F:PForm;I:Integer;X,Y:Integer);
+Var
+ M:Integer;
+ R:LongInt;
+Begin
+ M:=MDyn;
+ MAdd(M,'Couper','Ctrl+X',cmFCut);
+ MAdd(M,'Copier','Ctrl+C',cmFCopy);
+ MAdd(M,'Coller','Ctrl+V',cmFPaste);
+ MAdd(M,'Effacer','',cmFClear);
+ MSep(M);
+ MAdd(M,'Tout se~lectionner','Ctrl+A',cmFSelAll);
+ MSep(M);
+ MSub(M,'Inse~rer une fonction',mnFunc);
+ R:=GPopup(M,X,Y,0);
+ If R>cmFunc Then GFieldInsert(FuncText[R-cmFunc]) Else
+ If R>0 Then GFieldCmd(R);
+End;
+
+ { Clic dans le formulaire. Retourne frNone si le clic est ailleurs. }
+Function GFormMouse(F:PForm;Var E:TGEvent):LongInt;
+Var
+ I,R,VC,Row:Integer;
+ Ev:TGEvent;
+Begin
+ GFormMouse:=frNone;
+ I:=GFormHit(F,E.X,E.Y);
+ If I=0 Then Exit;
+ GFormMouse:=frDone;
+ With F^.F[I] do Begin
+  If Kind=fkButton Then Begin
+   GFormFocus(F,I);
+   GuBegin;
+   GuButton(X,Y,X+W,Y+H,Fr(Lbl),True,True);
+   GuEnd;
+   Repeat
+    GuWait(Ev);
+   Until(Ev.What=evUp)or(Ev.What=evKey);
+   GFieldDraw(F,I);
+   If GuIn(Ev.X,Ev.Y,X,Y,X+W,Y+H)or(Ev.What=evKey)Then GFormMouse:=frCmd+StrToLong(Opts,0);
+   Exit;
+  End;
+  GFormFocus(F,I);
+  Case Kind of
+   fkCheck,fkInf:If E.Btn=1 Then CheckToggle(F,I);
+   fkCombo:ComboOpen(F,I);
+   fkText,fkNum,fkFile:Begin
+    If(Kind=fkFile)and(E.X>X+W)Then Begin
+     FileBrowse(F,I);
+     Exit;
+    End;
+    If E.Btn=2 Then Begin
+     GFieldMenu(F,I,E.X,E.Y);
+     Exit;
+    End;
+    If E.Dbl Then Begin
+     EdAnc:=0;
+     EdPos:=Length(EdBuf);
+    End
+     Else
+    Begin
+     EdPos:=EdOfs+(E.X-X-3+4)div 8;
+     EdAnc:=-1;
+    End;
+    EdEnsure;
+    GFieldDraw(F,I);
+   End;
+   fkMemo:Begin
+    If E.Btn=2 Then Begin
+     GFieldMenu(F,I,E.X,E.Y);
+     Exit;
+    End;
+    R:=MemoRows(F,I);
+    If(MemoN>R)and(E.X>=X+W-12)Then Begin
+     Case GuScrollHit(X+W-12,Y,X+W,Y+H,E.Y,MTop-1,R,MemoN)of
+      1:Dec(MTop);
+      2:Dec(MTop,R);
+      4:Inc(MTop,R);
+      5:Inc(MTop);
+      3:MTop:=GuScrollPos(Y,Y+H,12,E.Y,R,MemoN)+1;
+     End;
+     If MTop>MemoN-R+1 Then MTop:=MemoN-R+1;
+     If MTop<1 Then MTop:=1;
+     If MRow<MTop Then MRow:=MTop;
+     If MRow>MTop+R-1 Then MRow:=MTop+R-1;
+    End
+     Else
+    Begin
+     VC:=(W-6)div 8;
+     Row:=MTop+(E.Y-Y-3)div 12;
+     If Row>MemoN Then Row:=MemoN;
+     If Row<1 Then Row:=1;
+     MRow:=Row;
+     MCol:=(E.X-X-3+4)div 8;
+     MSelA:=0;
+     If E.Dbl Then Begin
+      MSelA:=MRow;
+      MSelB:=MRow;
+     End;
+    End;
+    MemoEnsure(F,I);
+    GFieldDraw(F,I);
+   End;
+  End;
+ End;
+End;
+
+{ -------------------------------------------------------------------
+  Interface graphique : fenetre principale (barre d'outils, arbre,
+  panneau des proprietes, vues des recepteurs, barre d'etat)
+  ------------------------------------------------------------------- }
+
+Const
+ {$IFDEF FPC}
+ MaxVis=3000;
+ MaxCap=300;
+ CapReqMax=4096;
+ CapHdrMax=4096;
+ CapBodyMax=32768;
+ MaxResLn=600;
+ {$ELSE}
+ MaxVis=400;
+ MaxCap=40;
+ CapReqMax=512;
+ CapHdrMax=512;
+ CapBodyMax=1024;
+ MaxResLn=120;
+ {$ENDIF}
+ GTRowH=16;
+ MaxTb=24;
+ ChartName:Array[1..gkLast] of String[24]=(
+  'Temps de re~ponse','De~bit','Unite~s actives','Centiles','Distribution','Octets');
+
+Type
+ PCap=^TCap;
+ TCap=Record
+  Lbl:String[80];
+  Ok:Boolean;
+  CodeS:String[16];
+  Msg:String[80];
+  Fail:String[160];
+  Target:String;
+  Thr:String[60];
+  TS,El,Lat,Con,Bytes,Sent:LongInt;
+  Data:PByteArr;
+  ReqL,HdrL,BodyL:LongInt;
+ End;
+
+Var
+ GSel:PGNode;
+ GVis:Array[1..MaxVis] of PGNode;
+ GVisD:Array[1..MaxVis] of Byte;
+ GVisN,GTreeTop:Integer;
+ GFocus:Byte;           { 0 = arbre, 1 = proprietes, 2 = vue du recepteur }
+ GSplit:Integer;
+ GTbY2,GMainY1,GMainY2:Integer;
+ GModified:Boolean;
+ GFileName:String;
+ GStatus:String;
+ GClipNode:PGNode;
+ GRunning:Boolean;
+ GRunTotal:LongInt;
+ GDropTarget:PGNode;
+ TbN:Integer;
+ TbCap:Array[1..MaxTb] of String[14];
+ TbTip:Array[1..MaxTb] of String[60];
+ TbCmd:Array[1..MaxTb] of Word;
+ TbIco:Array[1..MaxTb] of Byte;
+ TbX1,TbX2:Array[1..MaxTb] of Integer;
+ GTbHot:Integer;
+  { Vues des recepteurs }
+ GViewY1:Integer;
+ GTblTop,GTblSel:Integer;
+ GChartKind:Integer;
+ Caps:Array[1..MaxCap] of PCap;
+ CapN:Integer;
+ GResSel,GResTop,GResTab,GResTxtTop:Integer;
+ ResLn:Array[1..MaxResLn] of PStr;
+ ResLnN:Integer;
+ ResFor:PCap;
+  { Options }
+ OptToolbar,OptOpenHtml,OptKeepBody,OptConfirm:Boolean;
+ OptSummary,OptMaxCap:Integer;
+ GSnapNode:PGNode;
+ GSnapField:Integer;
+
+Procedure GUndoPush;Forward;
+Procedure GExec(Cmd:Word);Forward;
+Procedure GDlgPaintAll;Forward;
+
+{ --- Parcours de l'arbre --------------------------------------------- }
+
+Procedure GBuildVis;
+
+ Procedure Walk(N:PGNode;D:Integer);
+ Var
+  C:PGNode;
+ Begin
+  If GVisN>=MaxVis Then Exit;
+  Inc(GVisN);
+  GVis[GVisN]:=N;
+  GVisD[GVisN]:=D;
+  If N^.Open Then Begin
+   C:=N^.First;
+   While C<>NIL do Begin
+    Walk(C,D+1);
+    C:=C^.Next;
+   End;
+  End;
+ End;
+
+Begin
+ GVisN:=0;
+ If GRoot<>NIL Then Walk(GRoot,0);
+End;
+
+Function GVisIndex(N:PGNode):Integer;
+Var
+ I:Integer;
+Begin
+ GVisIndex:=0;
+ For I:=1 to GVisN do If GVis[I]=N Then Begin
+  GVisIndex:=I;
+  Exit;
+ End;
+End;
+
+Function GTreeRows:Integer;
+Begin
+ GTreeRows:=(GMainY2-GMainY1-4)div GTRowH;
+End;
+
+ { Rang (ordre prefixe) d'un noeud et noeud d'un rang }
+Function GPreIndex(N:PGNode):Integer;
+Var
+ C:Integer;
+ Found:Boolean;
+
+ Procedure Walk(P:PGNode);
+ Var
+  Q:PGNode;
+ Begin
+  If Found Then Exit;
+  Inc(C);
+  If P=N Then Begin
+   Found:=True;
+   Exit;
+  End;
+  Q:=P^.First;
+  While(Q<>NIL)and Not Found do Begin
+   Walk(Q);
+   Q:=Q^.Next;
+  End;
+ End;
+
+Begin
+ C:=0;
+ Found:=False;
+ If GRoot<>NIL Then Walk(GRoot);
+ If Found Then GPreIndex:=C
+          Else GPreIndex:=1;
+End;
+
+Function GPreNode(Idx:Integer):PGNode;
+Var
+ C:Integer;
+ R:PGNode;
+
+ Procedure Walk(P:PGNode);
+ Var
+  Q:PGNode;
+ Begin
+  If R<>NIL Then Exit;
+  Inc(C);
+  If C=Idx Then Begin
+   R:=P;
+   Exit;
+  End;
+  Q:=P^.First;
+  While(Q<>NIL)and(R=NIL)do Begin
+   Walk(Q);
+   Q:=Q^.Next;
+  End;
+ End;
+
+Begin
+ C:=0;
+ R:=NIL;
+ If GRoot<>NIL Then Walk(GRoot);
+ If R=NIL Then R:=GRoot;
+ GPreNode:=R;
+End;
+
+ { Etat deplie des noeuds (ordre prefixe) }
+Function GOpenMask:String;
+Var
+ S:String;
+
+ Procedure Walk(P:PGNode);
+ Var
+  Q:PGNode;
+ Begin
+  If Length(S)>=255 Then Exit;
+  If P^.Open Then S:=S+'1'
+             Else S:=S+'0';
+  Q:=P^.First;
+  While Q<>NIL do Begin
+   Walk(Q);
+   Q:=Q^.Next;
+  End;
+ End;
+
+Begin
+ S:='';
+ If GRoot<>NIL Then Walk(GRoot);
+ GOpenMask:=S;
+End;
+
+Procedure GSetOpenMask(Const S:String);
+Var
+ C:Integer;
+
+ Procedure Walk(P:PGNode);
+ Var
+  Q:PGNode;
+ Begin
+  Inc(C);
+  If C<=Length(S)Then P^.Open:=S[C]='1';
+  Q:=P^.First;
+  While Q<>NIL do Begin
+   Walk(Q);
+   Q:=Q^.Next;
+  End;
+ End;
+
+Begin
+ C:=0;
+ If GRoot<>NIL Then Walk(GRoot);
+End;
+
+{ --- Capture des echantillons (arbre de resultats) ------------------- }
+
+Procedure CapFree(Var C:PCap);
+Begin
+ If C=NIL Then Exit;
+ If C^.Data<>NIL Then FreeMem(C^.Data,C^.ReqL+C^.HdrL+C^.BodyL+1);
+ Dispose(C);
+ C:=NIL;
+End;
+
+Procedure CapClear;
+Var
+ I:Integer;
+Begin
+ For I:=1 to CapN do CapFree(Caps[I]);
+ CapN:=0;
+ GResSel:=0;
+ GResTop:=1;
+ GResTxtTop:=1;
+ ResFor:=NIL;
+End;
+
+Procedure GuiCaptureSample(V:PVU;S:PStep;Ok:Boolean;Code:Word;Const CodeStr,Msg,Fail,Target:String;
+                           El,Lat,Con:LongInt);
+Var
+ C:PCap;
+ I,Lim:Integer;
+ RL,HL,BL:LongInt;
+Begin
+ Lim:=OptMaxCap;
+ If(Lim<1)or(Lim>MaxCap)Then Lim:=MaxCap;
+ If CapN>=Lim Then Begin
+  CapFree(Caps[1]);
+  For I:=1 to CapN-1 do Caps[I]:=Caps[I+1];
+  Dec(CapN);
+  If GResSel>0 Then Dec(GResSel);
+  If GResTop>1 Then Dec(GResTop);
+  ResFor:=NIL;
+ End;
+ New(C);
+ If(V^.LabelIdx>0)and(V^.LabelIdx<=LabelCount)Then C^.Lbl:=Labels[V^.LabelIdx].Name
+                                              Else C^.Lbl:=S^.Name;
+ C^.Ok:=Ok;
+ C^.CodeS:=Copy(CodeStr,1,16);
+ C^.Msg:=Copy(Msg,1,80);
+ C^.Fail:=Copy(Fail,1,160);
+ C^.Target:=Target;
+ C^.Thr:=Copy(ThreadName(V),1,60);
+ C^.TS:=Round(V^.T0);
+ C^.El:=El;
+ C^.Lat:=Lat;
+ C^.Con:=Con;
+ C^.Bytes:=V^.RecvBytes;
+ C^.Sent:=V^.SentBytes;
+ RL:=0;
+ HL:=0;
+ BL:=0;
+ If V^.ReqBuf<>NIL Then RL:=MinL(V^.ReqLen,CapReqMax);
+ If V^.HdrBuf<>NIL Then HL:=MinL(V^.HdrLen,CapHdrMax);
+ If V^.BodyBuf<>NIL Then BL:=MinL(V^.BodyLen,CapBodyMax);
+ If RL<0 Then RL:=0;
+ If HL<0 Then HL:=0;
+ If BL<0 Then BL:=0;
+ C^.ReqL:=RL;
+ C^.HdrL:=HL;
+ C^.BodyL:=BL;
+ GetMem(C^.Data,RL+HL+BL+1);
+ If RL>0 Then Move(V^.ReqBuf^,C^.Data^[0],RL);
+ If HL>0 Then Move(V^.HdrBuf^,C^.Data^[RL],HL);
+ If BL>0 Then Move(V^.BodyBuf^,C^.Data^[RL+HL],BL);
+ Inc(CapN);
+ Caps[CapN]:=C;
+End;
+
+Procedure ResFree;
+Var
+ I:Integer;
+Begin
+ For I:=1 to ResLnN do FreePStr(ResLn[I]);
+ ResLnN:=0;
+End;
+
+Procedure ResAdd(Const S:String;Width:Integer);
+Var
+ T:String;
+Begin
+ T:=S;
+ If Width<10 Then Width:=10;
+ Repeat
+  If ResLnN>=MaxResLn Then Exit;
+  Inc(ResLnN);
+  ResLn[ResLnN]:=NewPStr(Copy(T,1,Width));
+  Delete(T,1,Width);
+ Until T='';
+End;
+
+Procedure ResAddBytes(P:PByteArr;Start,Len:LongInt;Width:Integer);
+Var
+ I:LongInt;
+ S:String;
+ B:Byte;
+Begin
+ S:='';
+ For I:=Start to Start+Len-1 do Begin
+  B:=P^[I];
+  If B=10 Then Begin
+   ResAdd(S,Width);
+   S:='';
+  End
+   Else
+  If B<>13 Then Begin
+   If B=9 Then S:=S+'  ' Else
+   If B<32 Then S:=S+'.'
+           Else S:=S+Chr(B);
+   If Length(S)>=250 Then Begin
+    ResAdd(S,Width);
+    S:='';
+   End;
+  End;
+  If ResLnN>=MaxResLn Then Exit;
+ End;
+ If S<>''Then ResAdd(S,Width);
+End;
+
+Procedure ResBuild(C:PCap;Width:Integer);
+Begin
+ ResFree;
+ ResFor:=C;
+ GResTxtTop:=1;
+ If C=NIL Then Exit;
+ Case GResTab of
+  2:Begin
+   If C^.ReqL=0 Then ResAdd(Fr('(Aucune donne~e de reque^te conserve~e)'),Width)
+                Else ResAddBytes(C^.Data,0,C^.ReqL,Width);
+  End;
+  3:Begin
+   If C^.HdrL+C^.BodyL=0 Then ResAdd(Fr('(Aucune donne~e de re~ponse conserve~e)'),Width);
+   If C^.HdrL>0 Then ResAddBytes(C^.Data,C^.ReqL,C^.HdrL,Width);
+   If(C^.HdrL>0)and(C^.BodyL>0)Then ResAdd('',Width);
+   If C^.BodyL>0 Then ResAddBytes(C^.Data,C^.ReqL+C^.HdrL,C^.BodyL,Width);
+  End;
+  Else Begin
+   ResAdd(Fr('Libelle~ : ')+C^.Lbl,Width);
+   ResAdd(Fr('Unite~ : ')+C^.Thr,Width);
+   ResAdd(Fr('Cible : ')+C^.Target,Width);
+   ResAdd('',Width);
+   If C^.Ok Then ResAdd(Fr('Succe`s : oui'),Width)
+            Else ResAdd(Fr('Succe`s : NON'),Width);
+   ResAdd(Fr('Code de re~ponse : ')+C^.CodeS,Width);
+   ResAdd('Message : '+C^.Msg,Width);
+   If C^.Fail<>''Then ResAdd(Fr('E~chec : ')+C^.Fail,Width);
+   ResAdd('',Width);
+   ResAdd(Fr('Dure~e : ')+IStr(C^.El)+' ms',Width);
+   ResAdd(Fr('Latence : ')+IStr(C^.Lat)+' ms',Width);
+   ResAdd(Fr('Connexion : ')+IStr(C^.Con)+' ms',Width);
+   ResAdd(Fr('Octets rec%us : ')+IStr(C^.Bytes),Width);
+   ResAdd(Fr('Octets envoye~s : ')+IStr(C^.Sent),Width);
+   ResAdd(Fr('De~but : +')+IStr(C^.TS)+' ms',Width);
+  End;
+ End;
+End;
+
+{ --- Barre d'outils --------------------------------------------------- }
+
+Procedure TbAdd(Const Cap,Tip:String;Cmd:Word;Ico:Byte);
+Begin
+ If TbN>=MaxTb Then Exit;
+ Inc(TbN);
+ TbCap[TbN]:=Cap;
+ TbTip[TbN]:=Tip;
+ TbCmd[TbN]:=Cmd;
+ TbIco[TbN]:=Ico;
+End;
+
+Function GTbLimit:Integer;
+Begin
+ GTbLimit:=GuW-180;
+End;
+
+Function TbShort(Const S:String):String;
+Begin
+ If S='Nouveau'Then TbShort:='Nouv.' Else
+ If S='Ouvrir'Then TbShort:='Ouvr.' Else
+ If S='Enreg.'Then TbShort:='Enr.' Else
+ If S='Couper'Then TbShort:='Cou.' Else
+ If S='Copier'Then TbShort:='Cop.' Else
+ If S='Coller'Then TbShort:='Col.' Else
+ If S='Suppr.'Then TbShort:='Sup.' Else
+ If S='Activer'Then TbShort:='Act.' Else
+ If(S='De~marrer')or(S='Arre^ter')Then TbShort:='' Else
+ If S='Effacer'Then TbShort:='Eff.' Else
+ If S='Graphiques'Then TbShort:='Graph.' Else
+ If S='Chercher'Then TbShort:='Rech.'
+                Else TbShort:=S;
+End;
+
+Procedure GBuildToolbar;
+Var
+ I,X,W,Pass:Integer;
+Begin
+ TbN:=0;
+ TbAdd('Nouveau','Nouveau plan de test (Ctrl+N)',cmNew,0);
+ TbAdd('Ouvrir','Ouvrir un plan .PMT ou .JMX (Ctrl+O)',cmOpen,0);
+ TbAdd('Enreg.','Enregistrer le plan (Ctrl+S)',cmSave,0);
+ TbAdd('','',0,0);
+ TbAdd('De~marrer','De~marrer le test (Ctrl+R)',cmStart,1);
+ TbAdd('','De~marrer sans pauses (F6)',cmStartNoPause,2);
+ TbAdd('Arre^ter','Arre^ter le test (E~chap)',cmStop,3);
+ TbAdd('','Arre^t imme~diat',cmShutdown,4);
+ TbAdd('Effacer','Effacer les re~sultats (Ctrl+E)',cmClear,0);
+ TbAdd('','',0,0);
+ TbAdd('+','Ajouter un e~le~ment (Inser)',cmAddMenu,0);
+ TbAdd('Couper','Couper (Ctrl+X)',cmCut,0);
+ TbAdd('Copier','Copier (Ctrl+C)',cmCopy,0);
+ TbAdd('Coller','Coller (Ctrl+V)',cmPaste,0);
+ TbAdd('Suppr.','Supprimer l''e~le~ment (Suppr)',cmDelete,0);
+ TbAdd('Activer','Activer / de~sactiver (Ctrl+T)',cmToggle,0);
+ TbAdd('','',0,0);
+ TbAdd('Graphiques','Graphiques en plein e~cran (Ctrl+G)',cmCharts,0);
+ TbAdd('HTML','Tableau de bord HTML',cmHtml,0);
+ TbAdd('Chercher','Rechercher (Ctrl+F)',cmFind,0);
+ TbAdd('?','Aide (F1)',cmHelp,0);
+ For Pass:=1 to 2 do Begin
+  X:=4;
+  For I:=1 to TbN do Begin
+   If TbCmd[I]=0 Then W:=6
+    Else
+   Begin
+    W:=Length(Fr(TbCap[I]))*8+12;
+    If TbIco[I]<>0 Then Begin
+     Inc(W,14);
+     If TbCap[I]=''Then W:=24;
+    End;
+   End;
+   TbX1[I]:=X;
+   TbX2[I]:=X+W-1;
+   Inc(X,W+2);
+  End;
+  If(Pass=1)and(X>GTbLimit)Then For I:=1 to TbN do TbCap[I]:=TbShort(TbCap[I])
+   Else
+  Break;
+ End;
+End;
+
+Procedure GDrawTbIcon(Ico:Byte;X,Y:Integer;En:Boolean);
+Var
+ I:Integer;
+ C:Byte;
+Begin
+ Case Ico of
+  1,2:Begin
+   If En Then C:=ucGreen
+         Else C:=ucDark;
+   For I:=0 to 4 do GuLine(X+I,Y+I,X+I,Y+10-I,C);
+   If Ico=2 Then For I:=0 to 4 do GuLine(X+5+I,Y+I,X+5+I,Y+10-I,C);
+  End;
+  3:Begin
+   If En Then C:=ucRed
+         Else C:=ucDark;
+   GuBar(X,Y+1,X+8,Y+9,C);
+  End;
+  4:Begin
+   If En Then C:=ucRed
+         Else C:=ucDark;
+   GuLine(X,Y+1,X+8,Y+9,C);
+   GuLine(X+1,Y+1,X+9,Y+9,C);
+   GuLine(X+8,Y+1,X,Y+9,C);
+   GuLine(X+9,Y+1,X+1,Y+9,C);
+  End;
+ End;
+End;
+
+Procedure GDrawTbButton(I:Integer;Pressed:Boolean);
+Var
+ En:Boolean;
+ C:Byte;
+ TX:Integer;
+Begin
+ If(TbCmd[I]=0)or(TbX2[I]>GTbLimit)Then Exit;
+ En:=GCmdEnabled(TbCmd[I]);
+ GuBegin;
+ GuBar(TbX1[I],18,TbX2[I],GTbY2-2,ucLight);
+ If Pressed Then GuBevel(TbX1[I],18,TbX2[I],GTbY2-2,False) Else
+ If I=GTbHot Then GuBevel(TbX1[I],18,TbX2[I],GTbY2-2,True);
+ TX:=TbX1[I]+6;
+ If TbIco[I]<>0 Then Begin
+  GDrawTbIcon(TbIco[I],TX,(18+GTbY2)div 2-6,En);
+  Inc(TX,14);
+ End;
+ If En Then C:=ucBlack
+       Else C:=ucDark;
+ If Not En Then GuText(TX+1,(18+GTbY2)div 2-3,Fr(TbCap[I]),ucWhite);
+ GuText(TX,(18+GTbY2)div 2-4,Fr(TbCap[I]),C);
+ GuEnd;
+End;
+
+Procedure GDrawRunBox;
+Var
+ X,Y:Integer;
+ S:String;
+ El:Real;
+Begin
+ If Not OptToolbar Then Exit;
+ GuBegin;
+ X:=GuW-172;
+ Y:=18;
+ GuBar(X,Y,GuW-3,GTbY2-2,ucLight);
+ GuField(X+2,Y+1,GuW-5,GTbY2-3,ucBlack);
+ If GRunning Then Begin
+  GuBar(X+6,Y+5,X+15,Y+14,ucLGreen);
+  El:=(NowMs-TestStartMs)/1000;
+  If El<0 Then El:=0;
+  S:=IStr(ActiveVU)+'/'+IStr(VUCount)+' '+FmtDuration(El*1000);
+ End
+  Else
+ Begin
+  GuBar(X+6,Y+5,X+15,Y+14,ucDark);
+  If HaveResults Then S:=IStr(Total.Count)+Fr(' e~ch.')
+                 Else S:=Fr('Arre^te~');
+ End;
+ GuTextFit(X+21,Y+6,GuW-X-30,S,ucLGreen);
+ If Total.Errors>0 Then Begin
+  S:='!'+IStr(Total.Errors);
+  GuText(GuW-12-Length(S)*8,Y+6,S,ucLRed);
+ End;
+ GuEnd;
+End;
+
+Procedure GDrawToolbar;
+Var
+ I:Integer;
+Begin
+ If Not OptToolbar Then Exit;
+ GuBegin;
+ GuBar(0,16,GuW-1,GTbY2,ucLight);
+ GuLine(0,16,GuW-1,16,ucWhite);
+ GuLine(0,GTbY2,GuW-1,GTbY2,ucDark);
+ For I:=1 to TbN do Begin
+  If(TbCmd[I]=0)and(TbX1[I]<GTbLimit)Then Begin
+   GuLine(TbX1[I]+2,19,TbX1[I]+2,GTbY2-3,ucDark);
+   GuLine(TbX1[I]+3,19,TbX1[I]+3,GTbY2-3,ucWhite);
+  End
+   Else
+  GDrawTbButton(I,False);
+ End;
+ GDrawRunBox;
+ GuEnd;
+End;
+
+Function GTbAt(X,Y:Integer):Integer;
+Var
+ I:Integer;
+Begin
+ GTbAt:=0;
+ If Not OptToolbar or(Y<17)or(Y>GTbY2)Then Exit;
+ For I:=1 to TbN do If(TbCmd[I]<>0)and(X>=TbX1[I])and(X<=TbX2[I])and(TbX2[I]<=GTbLimit)Then GTbAt:=I;
+End;
+
+{ --- Barre d'etat ----------------------------------------------------- }
+
+Procedure GDrawStatus;
+Var
+ S,T:String;
+ Y,W:Integer;
+Begin
+ GuBegin;
+ Y:=GuH-18;
+ GuBar(0,Y,GuW-1,GuH-1,ucLight);
+ GuLine(0,Y,GuW-1,Y,ucWhite);
+ If HaveResults Then
+  T:=IStr(Total.Count)+Fr(' e~ch. | ')+RStr(StatErrPct(Total),2)+'% err. | moy. '+
+     RStr(StatAvg(Total),0)+' ms | '+RStr(StatRate(Total),1)+'/s'
+  Else T:=Fr('Aucun re~sultat');
+ W:=Length(T)*8+12;
+ If W>GuW div 2 Then W:=GuW div 2;
+ GuField(GuW-W-4,Y+3,GuW-5,GuH-4,ucLight);
+ GuTextFit(GuW-W,Y+6,W-6,T,ucBlack);
+ S:=GStatus;
+ If S=''Then Begin
+  If GFileName<>''Then S:=GFileName
+                  Else S:=Fr('Plan non enregistre~');
+  If GModified Then S:=S+Fr(' (modifie~)');
+ End;
+ GuField(3,Y+3,GuW-W-10,GuH-4,ucLight);
+ GuTextFit(7,Y+6,GuW-W-20,S,ucBlack);
+ GuEnd;
+End;
+
+Procedure GSetStatus(Const S:String);
+Begin
+ GStatus:=S;
+ GDrawStatus;
+End;
+
+{ --- Arbre ------------------------------------------------------------ }
+
+Procedure GDrawIcon(N:PGNode;X,Y:Integer);
+Var
+ C,TC:Byte;
+ L:Char;
+Begin
+ TC:=ucWhite;
+ Case N^.Kind of
+  nkPlan:Begin C:=ucMagenta; L:='P'; End;
+  nkGroup:Begin C:=ucBrown; L:='G'; End;
+  nkHttp:Begin C:=ucBlue; L:='H'; End;
+  nkTcp:Begin C:=ucBlue; L:='T'; End;
+  nkFile:Begin C:=ucBlue; L:='F'; End;
+  nkExec:Begin C:=ucBlue; L:='X'; End;
+  nkDns:Begin C:=ucBlue; L:='D'; End;
+  nkPause:Begin C:=ucBlue; L:='Z'; End;
+  nkTx:Begin C:=ucCyan; L:='T'; End;
+  nkOnce:Begin C:=ucCyan; L:='1'; End;
+  nkIf:Begin C:=ucCyan; L:='?'; End;
+  nkLoop:Begin C:=ucCyan; L:='B'; End;
+  nkWhile:Begin C:=ucCyan; L:='W'; End;
+  nkSimple:Begin C:=ucCyan; L:='S'; End;
+  nkHeaders:Begin C:=ucGreen; L:='E'; End;
+  nkCookies:Begin C:=ucGreen; L:='C'; End;
+  nkDefaults:Begin C:=ucGreen; L:='D'; End;
+  nkVars:Begin C:=ucGreen; L:='$'; End;
+  nkCsv:Begin C:=ucGreen; L:=','; End;
+  nkTimer:Begin C:=ucYellow; L:='M'; TC:=ucBlack; End;
+  nkTput:Begin C:=ucYellow; L:='%'; TC:=ucBlack; End;
+  nkAssert:Begin C:=ucRed; L:='A'; End;
+  nkExtract:Begin C:=ucLMagenta; L:='R'; End;
+  nkListener:Begin C:=ucLBlue; L:='L'; End;
+  Else Begin C:=ucDark; L:=' '; End;
+ End;
+ If N^.Off Then Begin
+  C:=ucLight;
+  TC:=ucDark;
+ End;
+ GuBar(X,Y,X+11,Y+11,C);
+ GuRect(X,Y,X+11,Y+11,ucDark);
+ If N^.Kind=nkListener Then Begin
+  GuBar(X+2,Y+7,X+3,Y+9,TC);
+  GuBar(X+5,Y+4,X+6,Y+9,TC);
+  GuBar(X+8,Y+2,X+9,Y+9,TC);
+ End
+  Else
+ If N^.Kind=nkTimer Then Begin
+  SetColor(ucBlack);
+  Circle(X+6,Y+6,4);
+  GuLine(X+6,Y+6,X+6,Y+3,ucBlack);
+  GuLine(X+6,Y+6,X+8,Y+6,ucBlack);
+ End
+  Else
+ GuText(X+2,Y+2,L,TC);
+End;
+
+Procedure GDrawTreeRow(I:Integer);
+Var
+ Y,X,XT,R:Integer;
+ N:PGNode;
+ S:String;
+ C,Bg:Byte;
+Begin
+ R:=I-GTreeTop;
+ If(R<0)or(R>=GTreeRows)Then Exit;
+ GuBegin;
+ Y:=GMainY1+2+R*GTRowH;
+ GuBar(1,Y,GSplit-15,Y+GTRowH-1,ucWhite);
+ If I<=GVisN Then Begin
+  N:=GVis[I];
+  X:=4+GVisD[I]*16;
+  If N^.First<>NIL Then Begin
+   GuBar(X,Y+3,X+8,Y+11,ucWhite);
+   GuRect(X,Y+3,X+8,Y+11,ucDark);
+   GuLine(X+2,Y+7,X+6,Y+7,ucBlack);
+   If Not N^.Open Then GuLine(X+4,Y+5,X+4,Y+9,ucBlack);
+  End;
+  GDrawIcon(N,X+12,Y+2);
+  XT:=X+28;
+  S:=Fr(GLabel(N));
+  If N=GSel Then Begin
+   If GFocus=0 Then Bg:=ucBlue
+               Else Bg:=ucLight;
+   If GFocus=0 Then C:=ucWhite
+               Else C:=ucBlack;
+   GuBar(XT-2,Y+1,MinL(XT+Length(S)*8+2,GSplit-15),Y+GTRowH-2,Bg);
+  End
+   Else
+  Begin
+   If N^.Mark Then GuBar(XT-2,Y+1,MinL(XT+Length(S)*8+2,GSplit-15),Y+GTRowH-2,ucYellow);
+   If N^.Off Then C:=ucDark
+             Else C:=ucBlack;
+  End;
+  GuTextFit(XT,Y+4,GSplit-15-XT,S,C);
+  If N^.Off Then GuLine(XT,Y+8,MinL(XT+Length(S)*8,GSplit-15),Y+8,C);
+  If N=GDropTarget Then GuRect(XT-3,Y,MinL(XT+Length(S)*8+3,GSplit-15),Y+GTRowH-1,ucRed);
+ End;
+ GuEnd;
+End;
+
+Procedure GDrawTree;
+Var
+ I,R:Integer;
+Begin
+ GuBegin;
+ R:=GTreeRows;
+ GuField(1,GMainY1+1,GSplit-15,GMainY2-1,ucWhite);
+ For I:=GTreeTop to GTreeTop+R-1 do GDrawTreeRow(I);
+ GuScrollBar(GSplit-13,GMainY1,GSplit-1,GMainY2,GTreeTop-1,R,MaxL(GVisN,1));
+ GuEnd;
+End;
+
+Procedure GEnsureSelVisible;
+Var
+ I,R:Integer;
+Begin
+ GBuildVis;
+ I:=GVisIndex(GSel);
+ R:=GTreeRows;
+ If I=0 Then Exit;
+ If I<GTreeTop Then GTreeTop:=I;
+ If I>GTreeTop+R-1 Then GTreeTop:=I-R+1;
+ If GTreeTop>GVisN-R+1 Then GTreeTop:=GVisN-R+1;
+ If GTreeTop<1 Then GTreeTop:=1;
+End;
+
+{ --- Panneau des proprietes ------------------------------------------- }
+
+Function GLstType(N:PGNode):Byte;
+Begin
+ GLstType:=ParseListenerType(GGet(N,'TYPE'));
+End;
+
+Procedure GCommonStepFields(F:PForm;Timeout:Boolean);
+Begin
+ If Timeout Then GAddField(F,fkNum,'De~lai de re~ponse (ms)','TIMEOUT','');
+ GAddField(F,fkNum,'Pause apre`s (ms)','THINK','');
+ GAddField(F,fkText,'Condition d''exe~cution','IF','');
+ GAddField(F,fkCheck,'Une seule fois par unite~ (ite~ration 1)','ONCE','0');
+End;
+
+Procedure GBuildForm(N:PGNode);
+Var
+ F:PForm;
+ T:String;
+ K:Byte;
+ I:Integer;
+Begin
+ F:=PanelForm;
+ GFormReset(F,N);
+ If N=NIL Then Exit;
+ Case N^.Kind of
+  nkPlan:Begin
+   GAddField(F,fkText,'Nom','NAME','');
+   GAddField(F,fkText,'Commentaires','COMMENT','');
+   GAddField(F,fkCheck,'Exe~cuter les groupes d''unite~s conse~cutivement','SERIAL','0');
+   GAddField(F,fkNum,'APDEX : seuil satisfaisant (ms)','APDEX_T','');
+   GAddField(F,fkNum,'APDEX : seuil tole~re~ (ms)','APDEX_F','');
+   GAddField(F,fkNote,'','',
+    'Le plan de test contient les groupes d''unite~s, les e~le~ments de configuration communs et les '+
+    're~cepteurs. Cliquez avec le bouton droit sur un e~le~ment de l''arbre pour ajouter, couper, '+
+    'copier, coller ou de~sactiver des e~le~ments.');
+  End;
+  nkGroup:Begin
+   GAddField(F,fkText,'Nom','NAME','');
+   GAddField(F,fkCombo,'Apre`s une erreur','ONERROR',
+    'CONTINUE=Continuer|NEXTLOOP=Passer a` l''ite~ration suivante|STOPTHREAD=Arre^ter l''unite~|'+
+    'STOPTEST=Arre^ter le test');
+   GAddField(F,fkNum,'Nombre d''unite~s (utilisateurs)','THREADS','');
+   GAddField(F,fkNum,'Monte~e en charge (s)','RAMPUP','');
+   GAddField(F,fkText,'Nombre d''ite~rations','LOOPS','');
+   GAddField(F,fkInf,'Infini','LOOPS','');
+   GAddField(F,fkNum,'Dure~e (s, 0 = sans limite)','DURATION','');
+   GAddField(F,fkNum,'De~lai de de~marrage (s)','DELAY','');
+   GAddField(F,fkNote,'','',
+    'Chaque unite~ virtuelle exe~cute les e~chantillonneurs du groupe dans l''ordre. Les unite~s '+
+    'de~marrent progressivement pendant la monte~e en charge.');
+  End;
+  nkHttp:Begin
+   GAddField(F,fkText,'Nom','NAME','');
+   GAddField(F,fkCombo,'Me~thode','METHOD','GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS');
+   GAddField(F,fkText,'URL (ou chemin)','URL','');
+   GAddField(F,fkMemo,'Parame`tres (nom=valeur)','PARAM','3');
+   GAddField(F,fkText,'Corps de la reque^te','BODY','');
+   GAddField(F,fkFile,'Fichier du corps','BODYFILE','');
+   GAddField(F,fkCheck,'Suivre les redirections','FOLLOW','1');
+   GAddField(F,fkCheck,'Connexion persistante (keep-alive)','KEEPALIVE','1');
+   GAddField(F,fkNum,'De~lai de connexion (ms)','CONNECTTIMEOUT','');
+   GCommonStepFields(F,True);
+  End;
+  nkTcp:Begin
+   GAddField(F,fkText,'Nom','NAME','');
+   GAddField(F,fkText,'Ho^te:port','HOST','');
+   GAddField(F,fkText,'Donne~es a` envoyer','SEND','');
+   GAddField(F,fkText,'Texte attendu','EXPECT','');
+   GAddField(F,fkCheck,'Lire la re~ponse','READ','1');
+   GAddField(F,fkNum,'De~lai de connexion (ms)','CONNECTTIMEOUT','');
+   GCommonStepFields(F,True);
+   GAddField(F,fkNote,'','','Les se~quences \r, \n et \t sont accepte~es dans les donne~es.');
+  End;
+  nkFile:Begin
+   GAddField(F,fkText,'Nom','NAME','');
+   GAddField(F,fkFile,'Chemin du fichier','PATH','');
+   GAddField(F,fkCombo,'Ope~ration','MODE','OPEN=Ouvrir et fermer|READ=Lire le contenu|WRITE=E~crire (cre~er)');
+   GAddField(F,fkNum,'Taille a` e~crire (octets)','SIZE','');
+   GCommonStepFields(F,False);
+  End;
+  nkExec:Begin
+   GAddField(F,fkText,'Nom','NAME','');
+   GAddField(F,fkFile,'Programme','PROGRAM','');
+   GAddField(F,fkText,'Parame`tres','PARAMS','');
+   GAddField(F,fkText,'Code de sortie attendu (ANY = tous)','EXITCODE','');
+   GCommonStepFields(F,True);
+  End;
+  nkDns:Begin
+   GAddField(F,fkText,'Nom','NAME','');
+   GAddField(F,fkText,'Nom d''ho^te','HOST','');
+   GCommonStepFields(F,True);
+  End;
+  nkPause:Begin
+   GAddField(F,fkText,'Nom','NAME','');
+   GAddField(F,fkNum,'Dure~e (ms)','DURATION','');
+   GAddField(F,fkNote,'','','Suspend l''unite~ virtuelle pendant la dure~e indique~e (Flow Control Action).');
+  End;
+  nkTx:Begin
+   GAddField(F,fkText,'Nom','NAME','');
+   GAddField(F,fkNote,'','',
+    'Produit un e~chantillon supple~mentaire mesurant le temps total des e~chantillonneurs '+
+    'enfants. La transaction e~choue si l''un d''eux e~choue.');
+  End;
+  nkOnce:Begin
+   GAddField(F,fkText,'Nom','NAME','');
+   GAddField(F,fkNote,'','','Les e~le~ments enfants ne sont exe~cute~s qu''a` la premie`re ite~ration de chaque unite~.');
+  End;
+  nkIf:Begin
+   GAddField(F,fkText,'Nom','NAME','');
+   GAddField(F,fkText,'Condition','CONDITION','');
+   GAddField(F,fkNote,'','',
+    'Exemples : ${var}==valeur | ${code}!=200 | ${n}>5 | true. Les e~le~ments enfants ne sont '+
+    'exe~cute~s que si la condition est vraie.');
+  End;
+  nkLoop:Begin
+   GAddField(F,fkText,'Nom','NAME','');
+   GAddField(F,fkText,'Nombre de boucles','COUNT','');
+   GAddField(F,fkInf,'Infini','COUNT','');
+   GAddField(F,fkNote,'','','Re~pe`te les e~le~ments enfants le nombre de fois indique~.');
+  End;
+  nkWhile:Begin
+   GAddField(F,fkText,'Nom','NAME','');
+   GAddField(F,fkText,'Condition','CONDITION','');
+   GAddField(F,fkNote,'','','Re~pe`te les e~le~ments enfants tant que la condition est vraie.');
+  End;
+  nkSimple:Begin
+   GAddField(F,fkText,'Nom','NAME','');
+   GAddField(F,fkNote,'','','Regroupe des e~le~ments sans modifier leur exe~cution.');
+  End;
+  nkHeaders:Begin
+   GAddField(F,fkMemo,'En-te^tes (Nom: valeur)','HEADER','12');
+   GAddField(F,fkNote,'','',
+    'Une ligne par en-te^te, par exemple Accept: application/json. Pre~fixez une ligne par - '+
+    'pour la de~sactiver.');
+  End;
+  nkCookies:GAddField(F,fkNote,'','',
+   'Les te~moins (cookies) rec%us sont conserve~s par chaque unite~ virtuelle et renvoye~s '+
+   'automatiquement. Supprimez ou de~sactivez cet e~le~ment pour ne pas les ge~rer.');
+  nkDefaults:Begin
+   GAddField(F,fkText,'URL de base','BASEURL','');
+   GAddField(F,fkText,'Mandataire (ho^te:port)','PROXY','');
+   GAddField(F,fkCheck,'Connexions persistantes (keep-alive)','KEEPALIVE','1');
+   GAddField(F,fkNum,'De~lai de re~ponse (ms)','TIMEOUT','');
+   GAddField(F,fkNum,'De~lai de connexion (ms)','CONNECTTIMEOUT','');
+   GAddField(F,fkText,'Agent utilisateur (User-Agent)','USERAGENT','');
+   GAddField(F,fkNote,'','','Les chemins relatifs des reque^tes HTTP sont comple~te~s par l''URL de base.');
+  End;
+  nkVars:Begin
+   GAddField(F,fkMemo,'Variables (nom=valeur)','VAR','12');
+   GAddField(F,fkNote,'','','Utilisez ${nom} dans les autres e~le~ments. Une ligne par variable.');
+  End;
+  nkCsv:Begin
+   GAddField(F,fkFile,'Fichier','FILE','CSV;TXT');
+   GAddField(F,fkText,'Noms des variables (se~pare~s par ,)','VARS','');
+   GAddField(F,fkText,'De~limiteur (\t = tabulation)','DELIMITER','');
+   GAddField(F,fkCheck,'Recommencer a` la fin du fichier','RECYCLE','1');
+   GAddField(F,fkCheck,'Arre^ter l''unite~ a` la fin du fichier','STOPTHREAD','0');
+   GAddField(F,fkNote,'','','Chaque ite~ration lit une ligne du fichier et de~finit les variables.');
+  End;
+  nkTimer:Begin
+   GAddField(F,fkCombo,'Type','TIMER','CONSTANT=Constante|UNIFORM=Ale~atoire uniforme|GAUSSIAN=Ale~atoire gaussienne');
+   GAddField(F,fkNum,'De~lai (ms)','TIMERDELAY','');
+   GAddField(F,fkNum,'E~cart ou plage ale~atoire (ms)','TIMERRANGE','');
+   GAddField(F,fkNote,'','','La pause est applique~e avant chaque e~chantillonneur de la porte~e.');
+  End;
+  nkTput:Begin
+   GAddField(F,fkText,'De~bit cible (e~chantillons par minute)','THROUGHPUT','');
+   GAddField(F,fkNote,'','','Limite le de~bit de l''ensemble du groupe d''unite~s.');
+  End;
+  nkAssert:Begin
+   GAddField(F,fkCombo,'Type','TYPE',
+    'CONTAINS=Corps contient|NOTCONTAINS=Corps ne contient pas|EQUALS=Corps e~gal a`|'+
+    'NOTEQUALS=Corps diffe~rent de|CODE=Code de re~ponse|NOTCODE=Code diffe~rent de|'+
+    'HEADER=En-te^tes contiennent|NOTHEADER=En-te^tes sans|DURATION=Dure~e max. (ms)|'+
+    'MINSIZE=Taille min.|MAXSIZE=Taille max.');
+   GAddField(F,fkText,'Valeur','VALUE','');
+   GAddField(F,fkNote,'','','Codes : liste se~pare~e par des virgules, 2xx accepte~. Les tailles sont en octets.');
+  End;
+  nkExtract:Begin
+   T:=GGet(N,'TYPE');
+   GAddField(F,fkCombo,'Type','TYPE','BOUNDARY=Bornes gauche et droite|REGEX=Expression re~gulie`re|'+
+             'JSON=Chemin JSON|HEADER=En-te^te de re~ponse');
+   GAddField(F,fkText,'Nom de la variable','VAR','');
+   If T='JSON'Then GAddField(F,fkText,'Chemin (ex. $.data.token)','PATH','') Else
+   If T='HEADER'Then GAddField(F,fkText,'Nom de l''en-te^te','HEADER','') Else
+   If T='REGEX'Then Begin
+    GAddField(F,fkText,'Expression (groupe entre parenthe`ses)','REGEX','');
+    GAddField(F,fkNum,'Occurrence (1 = premie`re)','MATCH','');
+   End
+    Else
+   Begin
+    GAddField(F,fkText,'Borne gauche','LEFT','');
+    GAddField(F,fkText,'Borne droite','RIGHT','');
+    GAddField(F,fkNum,'Occurrence (1 = premie`re)','MATCH','');
+   End;
+   GAddField(F,fkText,'Valeur par de~faut','DEFAULT','');
+   GAddField(F,fkNote,'','','La valeur extraite est disponible dans ${nom} pour les e~le~ments suivants.');
+  End;
+  nkListener:Begin
+   K:=GLstType(N);
+   GAddField(F,fkText,'Nom','NAME','');
+   GAddField(F,fkCombo,'Type','TYPE','SUMMARY=Rapport de synthe`se|AGGREGATE=Rapport agre~ge~|'+
+    'TREE=Arbre de re~sultats|GRAPH=Graphique de re~sultats|WRITER=E~criture des re~sultats (JTL)|'+
+    'HTML=Tableau de bord HTML');
+   Case K of
+    lkSummary,lkAggregate:Begin
+     GAddField(F,fkButton,'Effacer','',IStr(cmLstClear));
+     GAddField(F,fkButton,'Copier le tableau','',IStr(cmLstCopy));
+     GAddField(F,fkButton,'Enregistrer (CSV)...','',IStr(cmLstCsv));
+    End;
+    lkTree:GAddField(F,fkButton,'Effacer','',IStr(cmLstClear));
+    lkGraph:For I:=1 to gkLast do GAddField(F,fkButton,ChartName[I],'',IStr(cmChart+I-1));
+    lkWriter:Begin
+     GAddField(F,fkFile,'Fichier JTL','FILE','>JTL;CSV');
+     GAddField(F,fkButton,'Ouvrir le fichier','',IStr(cmLstOpenFile));
+     GAddField(F,fkNote,'','','Les re~sultats sont e~crits au format CSV de JMeter pendant le test.');
+    End;
+    lkHtml:Begin
+     GAddField(F,fkFile,'Fichier HTML','FILE','>HTML;HTM');
+     GAddField(F,fkButton,'Ge~ne~rer et ouvrir','',IStr(cmLstGenHtml));
+     GAddField(F,fkNote,'','','Le tableau de bord est produit automatiquement a` la fin de chaque test.');
+    End;
+   End;
+  End;
+ End;
+End;
+
+Function GPanelX1:Integer;
+Begin
+ GPanelX1:=GSplit+4;
+End;
+
+Procedure GPanelLayout;
+Begin
+ GFormLayout(PanelForm,GPanelX1,GMainY1+26,GuW-2,GMainY2-2);
+ If(GSel<>NIL)and(GSel^.Kind=nkListener)and(GLstType(GSel)in[lkSummary,lkAggregate,lkTree,lkGraph])Then Begin
+  GViewY1:=PanelForm^.Bottom;
+ End
+  Else
+ GViewY1:=0;
+End;
+
+{ --- Vues des recepteurs ---------------------------------------------- }
+
+Function TblCols(Agg:Boolean):Integer;
+Begin
+ If Agg Then TblCols:=12
+        Else TblCols:=11;
+End;
+
+Function TblHead(Agg:Boolean;C:Integer):String;
+Const
+ HS:Array[1..11] of String[10]=('Libelle~','E~ch.','Moyenne','Min','Max','E~c.type','Err.%',
+                                 'De~bit/s','Ko/s rec%.','Ko/s env.','Octets moy');
+ HA:Array[1..12] of String[10]=('Libelle~','E~ch.','Moyenne','Me~diane','90%','95%','99%',
+                                 'Min','Max','Err.%','De~bit/s','Ko/s');
+Begin
+ If Agg Then TblHead:=Fr(HA[C])
+        Else TblHead:=Fr(HS[C]);
+End;
+
+Type
+ TRowVals=Array[0..11] of String[40];
+
+Procedure TblRow(Agg:Boolean;Var L:TLabelStat;Lbl:Integer;Var V:TRowVals);
+Var
+ N:LongInt;
+ Sp:Real;
+Begin
+ Sp:=StatSpanSec(L);
+ If Sp<=0 Then Sp:=1;
+ V[0]:=L.Name;
+ V[1]:=IStr(L.Count);
+ V[2]:=RStr(StatAvg(L),0);
+ If Agg Then Begin
+  N:=HistBuild(Lbl);
+  V[3]:=IStr(HistPct(N,50));
+  V[4]:=IStr(HistPct(N,90));
+  V[5]:=IStr(HistPct(N,95));
+  V[6]:=IStr(HistPct(N,99));
+  If L.Count>0 Then V[7]:=IStr(L.MinE)
+               Else V[7]:='0';
+  V[8]:=IStr(L.MaxE);
+  V[9]:=RStr(StatErrPct(L),2)+'%';
+  V[10]:=RStr(StatRate(L),2);
+  V[11]:=RStr(L.SumBytes/1024.0/Sp,2);
+ End
+  Else
+ Begin
+  If L.Count>0 Then V[3]:=IStr(L.MinE)
+               Else V[3]:='0';
+  V[4]:=IStr(L.MaxE);
+  V[5]:=RStr(StatStdDev(L),1);
+  V[6]:=RStr(StatErrPct(L),2)+'%';
+  V[7]:=RStr(StatRate(L),2);
+  V[8]:=RStr(L.SumBytes/1024.0/Sp,2);
+  V[9]:=RStr(L.SumSent/1024.0/Sp,2);
+  If L.Count>0 Then V[10]:=RStr(L.SumBytes/L.Count,0)
+               Else V[10]:='0';
+ End;
+End;
+
+Procedure GDrawTable(Agg:Boolean;X1,Y1,X2,Y2:Integer);
+Var
+ NC,C,I,R,Rows,Y,CW,LW,X,Total_,Lbl:Integer;
+ V:TRowVals;
+ Bg,Fg:Byte;
+Begin
+ GuBegin;
+ GuField(X1,Y1,X2,Y2,ucWhite);
+ NC:=TblCols(Agg);
+ CW:=76;
+ LW:=X2-X1-14-(NC-1)*CW;
+ While(LW<120)and(NC>4)do Begin
+  Dec(NC);
+  LW:=X2-X1-14-(NC-1)*CW;
+ End;
+ GuBar(X1,Y1,X2-13,Y1+GuRowH+1,ucLight);
+ GuBevel(X1,Y1,X2-13,Y1+GuRowH+1,True);
+ GuText(X1+4,Y1+4,TblHead(Agg,1),ucBlack);
+ For C:=2 to NC do GuText(X1+LW+(C-1)*CW-4-Length(TblHead(Agg,C))*8,Y1+4,TblHead(Agg,C),ucBlack);
+ Rows:=(Y2-Y1-GuRowH-4)div GuRowH;
+ Total_:=LabelCount+1;
+ If GTblTop>Total_-Rows+1 Then GTblTop:=Total_-Rows+1;
+ If GTblTop<1 Then GTblTop:=1;
+ If Not HaveResults Then
+  GuText(X1+8,Y1+GuRowH+10,Fr('Aucun re~sultat : de~marrez le test (Ctrl+R).'),ucDark)
+  Else
+ For R:=0 to Rows-1 do Begin
+  I:=GTblTop+R;
+  If I>Total_ Then Break;
+  Y:=Y1+GuRowH+3+R*GuRowH;
+  If I<=LabelCount Then Begin
+   Lbl:=I;
+   TblRow(Agg,Labels[I],Lbl,V);
+  End
+   Else
+  TblRow(Agg,Total,0,V);
+  If I=GTblSel Then Begin
+   Bg:=ucBlue;
+   Fg:=ucWhite;
+  End
+   Else
+  Begin
+   If I>LabelCount Then Bg:=ucLight Else
+   If Odd(I)Then Bg:=ucWhite
+            Else Bg:=15;
+   Fg:=ucBlack;
+   If(I<=LabelCount)and(Labels[I].Errors>0)Then Fg:=ucRed;
+  End;
+  GuBar(X1+1,Y,X2-14,Y+GuRowH-1,Bg);
+  GuTextFit(X1+4,Y+3,LW-8,V[0],Fg);
+  For C:=2 to NC do Begin
+   X:=X1+LW+(C-1)*CW-4-Length(V[C-1])*8;
+   GuText(X,Y+3,V[C-1],Fg);
+  End;
+ End;
+ GuScrollBar(X2-12,Y1,X2,Y2,GTblTop-1,Rows,MaxL(Total_,1));
+ GuEnd;
+End;
+
+Procedure GResGeom(Var LX2,TX1,TY1:Integer);
+Begin
+ LX2:=GPanelX1+4+(GuW-GPanelX1-8)*38 div 100;
+ TX1:=LX2+6;
+ TY1:=GViewY1+22;
+End;
+
+Procedure GDrawResults;
+Var
+ LX2,TX1,TY1,X1,Y1,X2,Y2,Rows,R,I,Y,W:Integer;
+ C:PCap;
+ Fg,Bg:Byte;
+ Tabs:Array[1..3] of String[16];
+Begin
+ GuBegin;
+ X1:=GPanelX1+4;
+ Y1:=GViewY1;
+ X2:=GuW-6;
+ Y2:=GMainY2-4;
+ GResGeom(LX2,TX1,TY1);
+  { Liste des echantillons }
+ GuField(X1,Y1,LX2,Y2,ucWhite);
+ Rows:=(Y2-Y1-2)div GuRowH;
+ If GResTop>CapN-Rows+1 Then GResTop:=CapN-Rows+1;
+ If GResTop<1 Then GResTop:=1;
+ If CapN=0 Then GuText(X1+6,Y1+6,Fr('Aucun e~chantillon.'),ucDark);
+ For R:=0 to Rows-1 do Begin
+  I:=GResTop+R;
+  If I>CapN Then Break;
+  C:=Caps[I];
+  Y:=Y1+2+R*GuRowH;
+  If I=GResSel Then Begin
+   If GFocus=2 Then Bg:=ucBlue
+               Else Bg:=ucLight;
+   If GFocus=2 Then Fg:=ucWhite
+               Else Fg:=ucBlack;
+   GuBar(X1+1,Y,LX2-14,Y+GuRowH-1,Bg);
+  End
+   Else
+  Fg:=ucBlack;
+  If C^.Ok Then Begin
+   GuBar(X1+4,Y+3,X1+11,Y+10,ucGreen);
+  End
+   Else
+  Begin
+   GuBar(X1+4,Y+3,X1+11,Y+10,ucRed);
+   If I<>GResSel Then Fg:=ucRed;
+  End;
+  GuTextFit(X1+16,Y+3,LX2-X1-32,C^.Lbl,Fg);
+ End;
+ GuScrollBar(LX2-12,Y1,LX2,Y2,GResTop-1,Rows,MaxL(CapN,1));
+  { Onglets }
+ Tabs[1]:=Fr('Re~sultat');
+ Tabs[2]:=Fr('Reque^te');
+ Tabs[3]:=Fr('Re~ponse');
+ GuBar(TX1,Y1,X2,TY1-1,ucLight);
+ X1:=TX1;
+ For I:=1 to 3 do Begin
+  W:=Length(Tabs[I])*8+16;
+  If I=GResTab Then Begin
+   GuBar(X1,Y1,X1+W,TY1-1,ucWhite);
+   GuBevel(X1,Y1,X1+W,TY1+1,True);
+  End
+   Else
+  GuBevel(X1,Y1+3,X1+W,TY1-1,True);
+  GuText(X1+8,Y1+7,Tabs[I],ucBlack);
+  Inc(X1,W+2);
+ End;
+  { Texte du detail }
+ GuField(TX1,TY1,X2,Y2,ucWhite);
+ If(GResSel>0)and(GResSel<=CapN)Then Begin
+  If ResFor<>Caps[GResSel]Then ResBuild(Caps[GResSel],(X2-TX1-20)div 8);
+  Rows:=(Y2-TY1-4)div 11;
+  If GResTxtTop>ResLnN-Rows+1 Then GResTxtTop:=ResLnN-Rows+1;
+  If GResTxtTop<1 Then GResTxtTop:=1;
+  For R:=0 to Rows-1 do Begin
+   I:=GResTxtTop+R;
+   If I>ResLnN Then Break;
+   GuTextFit(TX1+4,TY1+4+R*11,X2-TX1-20,PS(ResLn[I]),ucBlack);
+  End;
+  GuScrollBar(X2-12,TY1,X2,Y2,GResTxtTop-1,Rows,MaxL(ResLnN,1));
+ End
+  Else
+ GuText(TX1+6,TY1+6,Fr('Se~lectionnez un e~chantillon.'),ucDark);
+ GuEnd;
+End;
+
+Procedure GDrawChartView;
+Var
+ X1,Y1,X2,Y2:Integer;
+Begin
+ GuBegin;
+ X1:=GPanelX1+4;
+ Y1:=GViewY1;
+ X2:=GuW-6;
+ Y2:=GMainY2-4;
+ GuField(X1,Y1,X2,Y2,ucWhite);
+ If HaveResults and(SampleCount>0)Then Begin
+  GrBackend:=gbBgi;
+  GrCW:=8;
+  GrCH:=10;
+  If(GChartKind<1)or(GChartKind>gkLast)Then GChartKind:=1;
+  PrepChart(GChartKind,MaxL((X2-X1)div 8,10),True);
+  DrawChart(X1+1,Y1+1,X2-X1-1,Y2-Y1-1);
+ End
+  Else
+ GuText(X1+8,Y1+8,Fr('Aucun re~sultat : de~marrez le test (Ctrl+R).'),ucDark);
+ GuEnd;
+End;
+
+Procedure GDrawView;
+Begin
+ If(GViewY1=0)or(GSel=NIL)or(GSel^.Kind<>nkListener)Then Exit;
+ If GViewY1>GMainY2-40 Then Exit;
+ Case GLstType(GSel)of
+  lkSummary:GDrawTable(False,GPanelX1+4,GViewY1,GuW-6,GMainY2-4);
+  lkAggregate:GDrawTable(True,GPanelX1+4,GViewY1,GuW-6,GMainY2-4);
+  lkTree:GDrawResults;
+  lkGraph:GDrawChartView;
+ End;
+End;
+
+Procedure GDrawPanel;
+Var
+ X1:Integer;
+ S:String;
+Begin
+ GuBegin;
+ X1:=GPanelX1;
+ GuBar(X1,GMainY1,GuW-1,GMainY2,ucLight);
+ If GSel<>NIL Then Begin
+  GuBar(X1+2,GMainY1+2,GuW-3,GMainY1+22,ucBlue);
+  If GSel^.Kind=nkListener Then S:=Fr(ListenerKindDesc(GLstType(GSel)))
+                           Else S:=Fr(GKindName(GSel^.Kind));
+  If GSel^.Kind=nkTimer Then S:=Fr(GLabel(GSel));
+  GuText(X1+8,GMainY1+8,S,ucWhite);
+  GuText(X1+9,GMainY1+8,S,ucWhite);
+  If GSel^.Off Then GuText(GuW-8-11*8,GMainY1+8,Fr('(de~sactive~)'),ucYellow);
+  GFormDraw(PanelForm);
+  GDrawView;
+ End;
+ GuEnd;
+End;
+
+Procedure GDrawSplitter;
+Begin
+ GuBegin;
+ GuBar(GSplit,GMainY1,GSplit+3,GMainY2,ucLight);
+ GuLine(GSplit+1,GMainY1,GSplit+1,GMainY2,ucWhite);
+ GuLine(GSplit+3,GMainY1,GSplit+3,GMainY2,ucDark);
+ GuEnd;
+End;
+
+Procedure GLayout;
+Begin
+ If OptToolbar Then GTbY2:=41
+               Else GTbY2:=15;
+ GMainY1:=GTbY2+1;
+ GMainY2:=GuH-20;
+ If GSplit<160 Then GSplit:=160;
+ If GSplit>GuW-240 Then GSplit:=GuW-240;
+End;
+
+Procedure GRedrawAll;
+Begin
+ GuBegin;
+ GLayout;
+ GuBar(0,GMainY2-1,GuW-1,GuH-1,ucLight);
+ GDrawMenuBar(0,Not GRunning);
+ GDrawToolbar;
+ GBuildVis;
+ GDrawTree;
+ GDrawSplitter;
+ GPanelLayout;
+ GDrawPanel;
+ GDrawStatus;
+ GDlgPaintAll;
+ GuEnd;
+End;
+
+ { Selection d'un noeud : reconstruit le panneau des proprietes }
+Procedure GSelect(N:PGNode);
+Begin
+ If N=NIL Then N:=GRoot;
+ GFocus:=0;
+ GFormBlur(PanelForm);
+ GSel:=N;
+ GSnapNode:=NIL;
+ GTblSel:=0;
+ GTblTop:=1;
+ GBuildForm(N);
+ GEnsureSelVisible;
+ GuBegin;
+ GDrawToolbar;
+ GDrawTree;
+ GPanelLayout;
+ GDrawPanel;
+ GuEnd;
+End;
+
+ { Notifications du moteur de formulaires }
+Procedure GBeforeChange(F:PForm);
+Begin
+ If F<>PanelForm Then Exit;
+ If(GSnapNode<>F^.Node)or(GSnapField<>F^.Focus)Then Begin
+  GUndoPush;
+  GSnapNode:=F^.Node;
+  GSnapField:=F^.Focus;
+ End;
+End;
+
+Procedure GAfterChange(F:PForm;I:Integer);
+Var
+ K:String;
+ Foc:Integer;
+Begin
+ If F<>PanelForm Then Exit;
+ If Not GModified Then Begin
+  GModified:=True;
+  GDrawStatus;
+ End;
+ K:=F^.F[I].Key;
+ If(K='TYPE')or((K='TIMER')and(GSel<>NIL)and(GSel^.Kind=nkTimer))Then Begin
+  Foc:=F^.Focus;
+  GBuildForm(GSel);
+  GPanelLayout;
+  If(Foc>0)and(Foc<=F^.N)Then F^.Focus:=Foc;
+  GDrawPanel;
+ End;
+ GDrawTree;
+End;
+
+{ -------------------------------------------------------------------
+  Interface graphique : boites de dialogue (messages, formulaires,
+  selection de fichiers, visionneuse de texte, graphiques)
+  Les boites ouvertes forment une pile : GRedrawAll redessine la
+  fenetre principale puis chaque boite, du bas vers le haut.
+  ------------------------------------------------------------------- }
+
+Const
+ MaxDlg=6;
+ dkMsg=1;
+ dkForm=2;
+ dkFile=3;
+ dkText=4;
+ dkChart=5;
+ mbOk=1;
+ mbOkCancel=2;
+ mbYesNo=3;
+ mbYesNoCancel=4;
+ {$IFDEF FPC}
+ MaxFEnt=3000;
+ MaxView=20000;
+ {$ELSE}
+ MaxFEnt=300;
+ MaxView=1000;
+ {$ENDIF}
+ {$IFDEF UNIX}
+ GDirSep='/';
+ {$ELSE}
+ GDirSep='\';
+ {$ENDIF}
+
+Var
+ DlgN:Integer;
+ DlgK:Array[1..MaxDlg] of Byte;
+ DlgX1,DlgY1,DlgX2,DlgY2:Array[1..MaxDlg] of Integer;
+ DlgTitle:Array[1..MaxDlg] of String[80];
+ DlgPanelFocus:Integer;
+ DlgNode,FileNode:PGNode;
+ FileForm:PForm;
+  { Boite de message }
+ MsgText:String;
+ MsgBtnN,MsgFocus:Integer;
+ MsgBtnCap:Array[1..4] of String[16];
+ MsgBtnCmd:Array[1..4] of Word;
+ MsgBtnX1,MsgBtnX2:Array[1..4] of Integer;
+ MsgBtnY:Integer;
+  { Selection de fichiers }
+ FDir:String;
+ FEnt:Array[1..MaxFEnt] of PStr;
+ FEntDir:Array[1..MaxFEnt] of Boolean;
+ FEntSize:Array[1..MaxFEnt] of LongInt;
+ FEntN,FSel,FTop:Integer;
+ FListFocus:Boolean;
+ FLX1,FLY1,FLX2,FLY2:Integer;
+ FFilter:String;
+  { Visionneuse de texte }
+ VwL:Array[1..MaxView] of PStr;
+ VwN,VwTop,VwLeft:LongInt;
+ VwFind:String;
+ VwX1,VwY1,VwX2,VwY2:Integer;
+ VwBtnX:Array[1..3] of Integer;
+ VwTrunc:Boolean;
+  { Graphiques plein ecran }
+ ChZoom:Integer;
+
+
+{ --- Cadres ----------------------------------------------------------- }
+
+Procedure GuWindow(X1,Y1,X2,Y2:Integer;Const Title:String);
+Begin
+ GuBar(X1,Y1,X2,Y2,ucLight);
+ GuRect(X1,Y1,X2,Y2,ucBlack);
+ GuBevel(X1+1,Y1+1,X2-1,Y2-1,True);
+ GuBar(X1+3,Y1+3,X2-3,Y1+20,ucBlue);
+ GuTextFit(X1+8,Y1+8,X2-X1-40,Title,ucWhite);
+ GuButton(X2-19,Y1+5,X2-6,Y1+18,'',False,True);
+ GuLine(X2-16,Y1+8,X2-9,Y1+15,ucBlack);
+ GuLine(X2-16,Y1+15,X2-9,Y1+8,ucBlack);
+End;
+
+Function GDlgCloseHit(L,X,Y:Integer):Boolean;
+Begin
+ GDlgCloseHit:=GuIn(X,Y,DlgX2[L]-19,DlgY1[L]+5,DlgX2[L]-6,DlgY1[L]+18);
+End;
+
+Function GDlgPush(K:Byte;W,H:Integer;Const Title:String):Integer;
+Begin
+ If DlgN=0 Then Begin
+  DlgPanelFocus:=PanelForm^.Focus;
+  If DlgPanelFocus>0 Then GFormBlur(PanelForm);
+ End;
+ If DlgN<MaxDlg Then Inc(DlgN);
+ If W>GuW-8 Then W:=GuW-8;
+ If H>GuH-8 Then H:=GuH-8;
+ DlgK[DlgN]:=K;
+ DlgX1[DlgN]:=(GuW-W)div 2;
+ DlgY1[DlgN]:=(GuH-H)div 2;
+ DlgX2[DlgN]:=DlgX1[DlgN]+W-1;
+ DlgY2[DlgN]:=DlgY1[DlgN]+H-1;
+ DlgTitle[DlgN]:=Title;
+ GDlgPush:=DlgN;
+End;
+
+Procedure GDlgPop;
+Begin
+ If DlgN>0 Then Dec(DlgN);
+ GRedrawAll;
+ If(DlgN=0)and(DlgPanelFocus>0)and(GFocus=1)and(DlgPanelFocus<=PanelForm^.N)Then
+  GFormFocus(PanelForm,DlgPanelFocus);
+ If DlgN=0 Then DlgPanelFocus:=0;
+End;
+
+{ --- Boite de message ------------------------------------------------- }
+
+Procedure MsgPaint(L:Integer);
+Var
+ Lines:TNoteLines;
+ I,N:Integer;
+Begin
+ GuWindow(DlgX1[L],DlgY1[L],DlgX2[L],DlgY2[L],DlgTitle[L]);
+ N:=NoteLines(MsgText,DlgX2[L]-DlgX1[L]-32,Lines);
+ For I:=0 to N-1 do GuText(DlgX1[L]+16,DlgY1[L]+34+I*12,Lines[I],ucBlack);
+ For I:=1 to MsgBtnN do Begin
+  GuButton(MsgBtnX1[I],MsgBtnY,MsgBtnX2[I],MsgBtnY+20,MsgBtnCap[I],False,True);
+  If I=MsgFocus Then GuRect(MsgBtnX1[I]+3,MsgBtnY+3,MsgBtnX2[I]-3,MsgBtnY+17,ucBlack);
+ End;
+End;
+
+Function GMsgBox(Const Title,Text:String;Buttons:Byte):Word;
+Var
+ Lines:TNoteLines;
+ L,N,W,H,I,X,Max:Integer;
+ E:TGEvent;
+ R:Word;
+
+ Procedure Btn(Const C:String;Cmd:Word);
+ Begin
+  Inc(MsgBtnN);
+  MsgBtnCap[MsgBtnN]:=Fr(C);
+  MsgBtnCmd[MsgBtnN]:=Cmd;
+ End;
+
+ Function Cancel:Word;
+ Begin
+  Case Buttons of
+   mbOk:Cancel:=cmOk;
+   mbYesNo:Cancel:=cmNo;
+   Else Cancel:=cmCancel;
+  End;
+ End;
+
+Begin
+ MsgText:=Fr(Text);
+ MsgBtnN:=0;
+ Case Buttons of
+  mbOkCancel:Begin
+   Btn('OK',cmOk);
+   Btn('Annuler',cmCancel);
+  End;
+  mbYesNo:Begin
+   Btn('Oui',cmYes);
+   Btn('Non',cmNo);
+  End;
+  mbYesNoCancel:Begin
+   Btn('Oui',cmYes);
+   Btn('Non',cmNo);
+   Btn('Annuler',cmCancel);
+  End;
+  Else Btn('OK',cmOk);
+ End;
+ MsgFocus:=1;
+  { Dimensions }
+ Max:=0;
+ N:=0;
+ For I:=1 to Length(MsgText)do Begin
+  If MsgText[I]='|'Then N:=0
+   Else
+  Begin
+   Inc(N);
+   If N>Max Then Max:=N;
+  End;
+ End;
+ W:=Max*8+40;
+ If W>480 Then W:=480;
+ If W<300 Then W:=300;
+ If W>GuW-16 Then W:=GuW-16;
+ N:=NoteLines(MsgText,W-32,Lines);
+ H:=34+N*12+44;
+ L:=GDlgPush(dkMsg,W,H,Fr(Title));
+ MsgBtnY:=DlgY2[L]-32;
+ X:=(DlgX1[L]+DlgX2[L])div 2-(MsgBtnN*90-10)div 2;
+ For I:=1 to MsgBtnN do Begin
+  MsgBtnX1[I]:=X;
+  MsgBtnX2[I]:=X+79;
+  Inc(X,90);
+ End;
+ GuBegin;
+ MsgPaint(L);
+ GuEnd;
+ R:=0;
+ Repeat
+  GuWait(E);
+  Case E.What of
+   evKey:Case E.Key of
+    kbClosed:R:=Cancel;
+    kbEsc:R:=Cancel;
+    kbEnter,32:R:=MsgBtnCmd[MsgFocus];
+    kbLeft,kbShiftTab,kbUp:Begin
+     Dec(MsgFocus);
+     If MsgFocus<1 Then MsgFocus:=MsgBtnN;
+    End;
+    kbRight,kbTab,kbDown:Begin
+     If(E.Key=kbTab)and((E.Shift and ssShift)<>0)Then Dec(MsgFocus)
+                                                 Else Inc(MsgFocus);
+     If MsgFocus>MsgBtnN Then MsgFocus:=1;
+     If MsgFocus<1 Then MsgFocus:=MsgBtnN;
+    End;
+    3:ClipSetStr(MsgText);
+    Else If(E.Key>32)and(E.Key<256)Then
+     For I:=1 to MsgBtnN do If UpCase(MsgBtnCap[I][1])=UpCase(Chr(E.Key))Then R:=MsgBtnCmd[I];
+   End;
+   evDown:Begin
+    If GDlgCloseHit(L,E.X,E.Y)Then R:=Cancel;
+    For I:=1 to MsgBtnN do If GuIn(E.X,E.Y,MsgBtnX1[I],MsgBtnY,MsgBtnX2[I],MsgBtnY+20)Then Begin
+     MsgFocus:=I;
+     GuBegin;
+     GuButton(MsgBtnX1[I],MsgBtnY,MsgBtnX2[I],MsgBtnY+20,MsgBtnCap[I],True,True);
+     GuEnd;
+     Repeat
+      GuWait(E);
+     Until(E.What=evUp)or(E.What=evKey);
+     If(E.What=evKey)or GuIn(E.X,E.Y,MsgBtnX1[I],MsgBtnY,MsgBtnX2[I],MsgBtnY+20)Then R:=MsgBtnCmd[I];
+    End;
+   End;
+  End;
+  If R=0 Then Begin
+   GuBegin;
+   MsgPaint(L);
+   GuEnd;
+  End;
+ Until R<>0;
+ GDlgPop;
+ GMsgBox:=R;
+End;
+
+Procedure GInfo(Const Text:String);
+Begin
+ GMsgBox('PMETER',Text,mbOk);
+End;
+
+Procedure GError(Const Text:String);
+Begin
+ GMsgBox('Erreur',Text,mbOk);
+End;
+
+{ --- Formulaires en boite de dialogue --------------------------------- }
+
+Procedure DlgBegin;
+Begin
+ If DlgNode=NIL Then DlgNode:=GNew(nkDialog);
+ FreeItems(DlgNode^.Props);
+ GFormReset(DlgForm,DlgNode);
+End;
+
+Function DlgVal(Const Key:String):String;
+Begin
+ DlgVal:=GGet(DlgNode,Key);
+End;
+
+Procedure DlgSet(Const Key,Value:String);
+Begin
+ GSet(DlgNode,Key,Value);
+End;
+
+Function DlgBool(Const Key:String):Boolean;
+Begin
+ DlgBool:=StrToBool(DlgVal(Key),False);
+End;
+
+Procedure DlgButtons(Const Ok:String);
+Begin
+ GAddField(DlgForm,fkButton,Ok,'',IStr(cmOk));
+ GAddField(DlgForm,fkButton,'Annuler','',IStr(cmCancel));
+End;
+
+Procedure FormDlgPaint(L:Integer);
+Begin
+ GuWindow(DlgX1[L],DlgY1[L],DlgX2[L],DlgY2[L],DlgTitle[L]);
+ GFormDraw(DlgForm);
+End;
+
+ { Prochain champ avec rebouclage }
+Procedure GFormCycle(F:PForm;Dir:Integer);
+Begin
+ If Not GFormNext(F,Dir)Then Begin
+  GFormBlur(F);
+  GFormNext(F,Dir);
+ End;
+End;
+
+ { Execute le formulaire DlgForm (deja rempli). Retourne la commande
+   du bouton choisi (cmOk, cmCancel ou autre). }
+Function GDlgForm(Const Title:String;W:Integer):Word;
+Var
+ L,H,I:Integer;
+ E:TGEvent;
+ R:LongInt;
+ Res:Word;
+Begin
+ If W>GuW-16 Then W:=GuW-16;
+ GFormLayout(DlgForm,0,0,W-8,30000);
+ H:=DlgForm^.Bottom+30;
+ L:=GDlgPush(dkForm,W,H,Fr(Title));
+ GFormLayout(DlgForm,DlgX1[L]+4,DlgY1[L]+24,DlgX2[L]-4,DlgY2[L]-4);
+ GuBegin;
+ FormDlgPaint(L);
+ GuEnd;
+ DlgForm^.Focus:=0;
+ GFormNext(DlgForm,1);
+ Res:=0;
+ Repeat
+  GuWait(E);
+  R:=frNone;
+  Case E.What of
+   evKey:Case E.Key of
+    kbClosed,kbEsc:Res:=cmCancel;
+    kbTab:If(E.Shift and ssShift)<>0 Then GFormCycle(DlgForm,-1)
+                                     Else GFormCycle(DlgForm,1);
+    kbShiftTab:GFormCycle(DlgForm,-1);
+    Else Begin
+     R:=GFormKey(DlgForm,E.Key,E.Shift);
+     If(R=frNone)and((E.Key=kbUp)or(E.Key=kbDown))Then Begin
+      I:=DlgForm^.Focus;
+      If(I>0)and(DlgForm^.F[I].Kind<>fkMemo)Then Begin
+       If E.Key=kbUp Then GFormCycle(DlgForm,-1)
+                     Else GFormCycle(DlgForm,1);
+      End;
+     End;
+    End;
+   End;
+   evDown:Begin
+    If GDlgCloseHit(L,E.X,E.Y)Then Res:=cmCancel
+                              Else R:=GFormMouse(DlgForm,E);
+   End;
+  End;
+  If R=frAccept Then Res:=cmOk Else
+  If R>=frCmd Then Res:=R-frCmd;
+ Until Res<>0;
+ GFormBlur(DlgForm);
+ MemoFree;
+ GDlgPop;
+ GDlgForm:=Res;
+End;
+
+Function GInputBox(Const Title,Prompt:String;Var S:String):Boolean;
+Begin
+ DlgBegin;
+ DlgSet('VALUE',S);
+ GAddField(DlgForm,fkText,Prompt,'VALUE','');
+ DlgButtons('OK');
+ GInputBox:=False;
+ If GDlgForm(Title,440)=cmOk Then Begin
+  S:=DlgVal('VALUE');
+  GInputBox:=True;
+ End;
+End;
+
+{ --- Selection de fichiers ------------------------------------------- }
+
+Function GTempDir:String;
+Var
+ S:String;
+Begin
+ S:=GetEnv('TEMP');
+ If S=''Then S:=GetEnv('TMP');
+ {$IFDEF UNIX}
+ If S=''Then S:='/tmp';
+ {$ENDIF}
+ If S=''Then GetDir(0,S);
+ If(S<>'')and(S[Length(S)]<>GDirSep)Then S:=S+GDirSep;
+ GTempDir:=S;
+End;
+
+Function GIsSep(C:Char):Boolean;
+Begin
+ GIsSep:=(C='/')or(C='\');
+End;
+
+Function GDirOf(Const Path:String):String;
+Var
+ I:Integer;
+Begin
+ I:=Length(Path);
+ While(I>0)and Not GIsSep(Path[I])and(Path[I]<>':')do Dec(I);
+ GDirOf:=Copy(Path,1,I);
+End;
+
+Function GNameOf(Const Path:String):String;
+Begin
+ GNameOf:=Copy(Path,Length(GDirOf(Path))+1,255);
+End;
+
+Function GExtOf(Const Path:String):String;
+Var
+ N:String;
+ I:Integer;
+Begin
+ N:=GNameOf(Path);
+ I:=Length(N);
+ While(I>0)and(N[I]<>'.')do Dec(I);
+ If I=0 Then GExtOf:=''
+        Else GExtOf:=UpStr(Copy(N,I+1,255));
+End;
+
+Function GFileExists(Const Path:String):Boolean;
+Var
+ SR:SearchRec;
+Begin
+ FindFirst(Path,AnyFile-Directory-VolumeID,SR);
+ GFileExists:=DosError=0;
+ {$IFDEF FPC}
+ FindClose(SR);
+ {$ENDIF}
+End;
+
+Function GDirExists(Path:String):Boolean;
+Var
+ SR:SearchRec;
+Begin
+ GDirExists:=False;
+ While(Length(Path)>1)and GIsSep(Path[Length(Path)])and(Path[Length(Path)-1]<>':')do Dec(Path[0]);
+ If Path=''Then Exit;
+ If(Length(Path)<=3)and(Pos(':',Path)=2)Then Begin
+  GDirExists:=True;
+  Exit;
+ End;
+ If(Path=GDirSep)Then Begin
+  GDirExists:=True;
+  Exit;
+ End;
+ FindFirst(Path,Directory,SR);
+ If DosError=0 Then GDirExists:=(SR.Attr and Directory)<>0;
+ {$IFDEF FPC}
+ FindClose(SR);
+ {$ENDIF}
+End;
+
+Function GFullPath(Const S:String):String;
+Var
+ R:String;
+Begin
+ R:=FExpand(S);
+ GFullPath:=R;
+End;
+
+Function FilterMatch(Const Name:String):Boolean;
+Var
+ E,F:String;
+ I:Integer;
+Begin
+ FilterMatch:=True;
+ If(FFilter='')or(FFilter='*')or(FFilter='*.*')Then Exit;
+ E:=GExtOf(Name);
+ For I:=1 to FieldCount(FFilter,';')do Begin
+  F:=UpStr(Trim(FieldOf(FFilter,';',I)));
+  If Copy(F,1,2)='*.'Then Delete(F,1,2);
+  If(F='*')or(F=E)Then Exit;
+ End;
+ FilterMatch:=False;
+End;
+
+Procedure FileFree;
+Var
+ I:Integer;
+Begin
+ For I:=1 to FEntN do FreePStr(FEnt[I]);
+ FEntN:=0;
+End;
+
+Function FileLess(A,B:Integer):Boolean;
+Begin
+ If FEntDir[A]<>FEntDir[B]Then FileLess:=FEntDir[A]
+                          Else FileLess:=UpStr(PS(FEnt[A]))<UpStr(PS(FEnt[B]));
+End;
+
+Procedure FileLoad;
+Var
+ SR:SearchRec;
+ I,J:Integer;
+ P:PStr;
+ D:Boolean;
+ Z:LongInt;
+Begin
+ FileFree;
+ {$IFDEF UNIX}
+ FindFirst(FDir+'*',AnyFile,SR);
+ {$ELSE}
+ FindFirst(FDir+'*.*',AnyFile,SR);
+ {$ENDIF}
+ While(DosError=0)and(FEntN<MaxFEnt)do Begin
+  If(SR.Name<>'.')and((SR.Attr and VolumeID)=0)Then Begin
+   D:=(SR.Attr and Directory)<>0;
+   If(SR.Name='..')and((Length(FDir)<=1)or((Length(FDir)<=3)and(Pos(':',FDir)=2)))Then
+   Else
+   If D or FilterMatch(SR.Name)Then Begin
+    {$IFDEF UNIX}
+    If D or(SR.Name[1]<>'.')Then
+    {$ENDIF}
+    Begin
+     Inc(FEntN);
+     FEnt[FEntN]:=NewPStr(SR.Name);
+     FEntDir[FEntN]:=D;
+     FEntSize[FEntN]:=SR.Size;
+    End;
+   End;
+  End;
+  FindNext(SR);
+ End;
+ {$IFDEF FPC}
+ FindClose(SR);
+ {$ENDIF}
+  { Tri par insertion : dossiers d'abord }
+ For I:=2 to FEntN do Begin
+  J:=I;
+  While(J>1)and FileLess(J,J-1)do Begin
+   P:=FEnt[J];
+   FEnt[J]:=FEnt[J-1];
+   FEnt[J-1]:=P;
+   D:=FEntDir[J];
+   FEntDir[J]:=FEntDir[J-1];
+   FEntDir[J-1]:=D;
+   Z:=FEntSize[J];
+   FEntSize[J]:=FEntSize[J-1];
+   FEntSize[J-1]:=Z;
+   Dec(J);
+  End;
+ End;
+ FSel:=0;
+ FTop:=1;
+End;
+
+Function FileRows:Integer;
+Begin
+ FileRows:=(FLY2-FLY1-4)div GuRowH;
+End;
+
+Procedure FileDrawList;
+Var
+ R,I,Y:Integer;
+ S,Z:String;
+ Fg:Byte;
+Begin
+ GuBegin;
+ GuField(FLX1,FLY1,FLX2,FLY2,ucWhite);
+ For R:=0 to FileRows-1 do Begin
+  I:=FTop+R;
+  If I>FEntN Then Break;
+  Y:=FLY1+2+R*GuRowH;
+  Fg:=ucBlack;
+  If I=FSel Then Begin
+   If FListFocus Then Begin
+    GuBar(FLX1+1,Y,FLX2-14,Y+GuRowH-1,ucBlue);
+    Fg:=ucWhite;
+   End
+    Else
+   GuBar(FLX1+1,Y,FLX2-14,Y+GuRowH-1,ucLight);
+  End;
+  S:=PS(FEnt[I]);
+  If FEntDir[I]Then Begin
+   GuBar(FLX1+5,Y+4,FLX1+15,Y+11,ucYellow);
+   GuBar(FLX1+5,Y+2,FLX1+9,Y+4,ucYellow);
+   GuRect(FLX1+5,Y+4,FLX1+15,Y+11,ucBrown);
+   If S='..'Then Z:=Fr('<PARENT>')
+            Else Z:=Fr('<DOSSIER>');
+  End
+   Else
+  Begin
+   GuRect(FLX1+6,Y+2,FLX1+14,Y+12,ucDark);
+   GuLine(FLX1+8,Y+5,FLX1+12,Y+5,ucDark);
+   GuLine(FLX1+8,Y+8,FLX1+12,Y+8,ucDark);
+   If FEntSize[I]>=10240 Then Z:=IStr(FEntSize[I]div 1024)+' Ko'
+                         Else Z:=IStr(FEntSize[I]);
+  End;
+  GuTextFit(FLX1+20,Y+3,FLX2-FLX1-40-Length(Z)*8,S,Fg);
+  GuText(FLX2-18-Length(Z)*8,Y+3,Z,Fg);
+ End;
+ If FEntN=0 Then GuText(FLX1+8,FLY1+6,Fr('(Aucun fichier)'),ucDark);
+ GuScrollBar(FLX2-12,FLY1,FLX2,FLY2,FTop-1,FileRows,MaxL(FEntN,1));
+ GuEnd;
+End;
+
+Procedure FilePaint(L:Integer);
+Begin
+ GuWindow(DlgX1[L],DlgY1[L],DlgX2[L],DlgY2[L],DlgTitle[L]);
+ GuText(DlgX1[L]+10,DlgY1[L]+30,'Dossier :',ucBlack);
+ GuField(DlgX1[L]+90,DlgY1[L]+26,DlgX2[L]-10,DlgY1[L]+41,ucLight);
+ GuTextFit(DlgX1[L]+94,DlgY1[L]+30,DlgX2[L]-DlgX1[L]-108,FDir,ucBlack);
+ FileDrawList;
+ GFormDraw(FileForm);
+End;
+
+Procedure FileEnsure;
+Var
+ R:Integer;
+Begin
+ R:=FileRows;
+ If FSel<1 Then FSel:=MinL(1,FEntN);
+ If FSel>FEntN Then FSel:=FEntN;
+ If(FSel>0)and(FSel<FTop)Then FTop:=FSel;
+ If FSel>FTop+R-1 Then FTop:=FSel-R+1;
+ If FTop>FEntN-R+1 Then FTop:=FEntN-R+1;
+ If FTop<1 Then FTop:=1;
+End;
+
+Procedure FileSetName(Const S:String);
+Begin
+ GSet(FileNode,'NAME',S);
+ If(EdForm=FileForm)and(FileForm^.Focus=1)Then Begin
+  EdBuf:=S;
+  EdPos:=Length(S);
+  EdAnc:=-1;
+  EdEnsure;
+ End;
+ GFieldDraw(FileForm,1);
+End;
+
+Procedure FileChDir(Const D:String);
+Var
+ S:String;
+Begin
+ S:=D;
+ If S='..'Then Begin
+  S:=FDir;
+  If(Length(S)>1)and GIsSep(S[Length(S)])Then Dec(S[0]);
+  S:=GDirOf(S);
+  If S=''Then S:=FDir;
+ End
+  Else
+ If Not((Length(S)>0)and(GIsSep(S[1])or(Pos(':',S)=2)))Then S:=FDir+S;
+ S:=GFullPath(S);
+ If(S<>'')and Not GIsSep(S[Length(S)])Then S:=S+GDirSep;
+ FDir:=S;
+ FileLoad;
+ FileEnsure;
+End;
+
+Function GFileDialog(Const Title,Filter:String;Save:Boolean;Var Name:String):Boolean;
+Var
+ L,I,J,R,W,H:Integer;
+ E:TGEvent;
+ Res:LongInt;
+ S,Flt,LastFlt,Ext,DefExt,Opt:String;
+ Done,Accept:Boolean;
+
+ Function TryAccept:Boolean;
+ Var
+  N:String;
+ Begin
+  TryAccept:=False;
+  N:=Trim(GGet(FileNode,'NAME'));
+  If N=''Then Begin
+   If(FSel>0)and FEntDir[FSel]Then Begin
+    FileChDir(PS(FEnt[FSel]));
+    GuBegin;
+    FilePaint(L);
+    GuEnd;
+   End;
+   Exit;
+  End;
+  If(Pos('*',N)>0)or(Pos('?',N)>0)Then Begin
+   FFilter:=GNameOf(N);
+   If GDirOf(N)<>''Then FileChDir(GDirOf(N))
+                   Else FileLoad;
+   FileSetName('');
+   GuBegin;
+   FilePaint(L);
+   GuEnd;
+   Exit;
+  End;
+  If Not((Length(N)>0)and(GIsSep(N[1])or(Pos(':',N)=2)))Then N:=FDir+N;
+  If GDirExists(N)Then Begin
+   FileChDir(N);
+   FileSetName('');
+   GuBegin;
+   FilePaint(L);
+   GuEnd;
+   Exit;
+  End;
+  N:=GFullPath(N);
+  If Save and(GExtOf(N)='')and(DefExt<>'')Then N:=N+'.'+LoStr(DefExt);
+  If Save Then Begin
+   If GFileExists(N)Then
+    If GMsgBox('Enregistrer','Le fichier '+N+' existe de~ja`.|Voulez-vous le remplacer ?',mbYesNo)<>cmYes Then Exit;
+  End
+   Else
+  If Not GFileExists(N)Then Begin
+   GError('Fichier introuvable :|'+N);
+   Exit;
+  End;
+  Name:=N;
+  TryAccept:=True;
+ End;
+
+ Procedure PickSel;
+ Begin
+  If(FSel>0)and(FSel<=FEntN)and Not FEntDir[FSel]Then FileSetName(PS(FEnt[FSel]));
+ End;
+
+Begin
+ GFileDialog:=False;
+ If FileNode=NIL Then FileNode:=GNew(nkDialog);
+ FreeItems(FileNode^.Props);
+  { Filtres }
+ Flt:='';
+ DefExt:='';
+ If Filter<>''Then Begin
+  For I:=1 to FieldCount(Filter,';')do Begin
+   Ext:=UpStr(Trim(FieldOf(Filter,';',I)));
+   If DefExt=''Then DefExt:=Ext;
+   If Flt<>''Then Flt:=Flt+';';
+   Flt:=Flt+'*.'+Ext;
+  End;
+  S:='';
+  For I:=1 to FieldCount(Filter,';')do Begin
+   If S<>''Then S:=S+', ';
+   S:=S+'*.'+LoStr(Trim(FieldOf(Filter,';',I)));
+  End;
+  Opt:=Flt+'=Fichiers '+S+'|*=Tous les fichiers (*.*)';
+ End
+  Else
+ Opt:='*=Tous les fichiers (*.*)';
+ If Flt=''Then Flt:='*';
+ FFilter:=Flt;
+  { Dossier initial }
+ S:=Name;
+ If S<>''Then S:=GFullPath(S);
+ If(S<>'')and GDirExists(S)Then Begin
+  FDir:=S;
+  S:='';
+ End
+  Else
+ If GDirOf(S)<>''Then Begin
+  FDir:=GDirOf(S);
+  S:=GNameOf(S);
+ End
+  Else
+ GetDir(0,FDir);
+ If(FDir<>'')and Not GIsSep(FDir[Length(FDir)])Then FDir:=FDir+GDirSep;
+ If Not GDirExists(FDir)Then Begin
+  GetDir(0,FDir);
+  If(FDir<>'')and Not GIsSep(FDir[Length(FDir)])Then FDir:=FDir+GDirSep;
+ End;
+ GSet(FileNode,'NAME',S);
+ GSet(FileNode,'FILTER',Flt);
+ LastFlt:=Flt;
+ GFormReset(FileForm,FileNode);
+ GAddField(FileForm,fkText,'Nom du fichier','NAME','');
+ GAddField(FileForm,fkCombo,'Type','FILTER',Opt);
+ If Save Then GAddField(FileForm,fkButton,'Enregistrer','',IStr(cmOk))
+         Else GAddField(FileForm,fkButton,'Ouvrir','',IStr(cmOk));
+ GAddField(FileForm,fkButton,'Annuler','',IStr(cmCancel));
+ GAddField(FileForm,fkButton,'Dossier parent','',IStr(cmBrowse));
+ W:=MinL(GuW-16,600);
+ H:=MinL(GuH-16,440);
+ L:=GDlgPush(dkFile,W,H,Fr(Title));
+ FLX1:=DlgX1[L]+10;
+ FLY1:=DlgY1[L]+48;
+ FLX2:=DlgX2[L]-10;
+ FLY2:=DlgY2[L]-84;
+ GFormLayout(FileForm,DlgX1[L]+4,FLY2+4,DlgX2[L]-4,DlgY2[L]-4);
+ FileLoad;
+  { Selection du fichier courant dans la liste }
+ For I:=1 to FEntN do If(S<>'')and(UpStr(PS(FEnt[I]))=UpStr(S))Then FSel:=I;
+ FileEnsure;
+ FListFocus:=False;
+ GuBegin;
+ FilePaint(L);
+ GuEnd;
+ FileForm^.Focus:=0;
+ GFormFocus(FileForm,1);
+ Done:=False;
+ Accept:=False;
+ Repeat
+  GuWait(E);
+  Res:=frNone;
+  Case E.What of
+   evKey:Begin
+    If(E.Key=kbClosed)or(E.Key=kbEsc)Then Done:=True Else
+    If(E.Key=kbTab)or(E.Key=kbShiftTab)Then Begin
+     If FListFocus Then Begin
+      FListFocus:=False;
+      FileDrawList;
+      FileForm^.Focus:=0;
+      If(E.Key=kbShiftTab)or((E.Shift and ssShift)<>0)Then GFormFocus(FileForm,FileForm^.N)
+                                                     Else GFormFocus(FileForm,1);
+     End
+      Else
+     Begin
+      If(E.Key=kbShiftTab)or((E.Shift and ssShift)<>0)Then J:=-1
+                                                     Else J:=1;
+      If Not GFormNext(FileForm,J)Then Begin
+       GFormBlur(FileForm);
+       FListFocus:=True;
+       FileEnsure;
+       FileDrawList;
+      End;
+     End;
+    End
+     Else
+    If FListFocus Then Begin
+     R:=FileRows;
+     Case E.Key of
+      kbUp:Dec(FSel);
+      kbDown:Inc(FSel);
+      kbPgUp:Dec(FSel,R);
+      kbPgDn:Inc(FSel,R);
+      kbHome:FSel:=1;
+      kbEnd:FSel:=FEntN;
+      kbBack:Begin
+       FileChDir('..');
+       GuBegin;
+       FilePaint(L);
+       GuEnd;
+      End;
+      kbEnter:If(FSel>0)and FEntDir[FSel]Then Begin
+       FileChDir(PS(FEnt[FSel]));
+       GuBegin;
+       FilePaint(L);
+       GuEnd;
+      End
+       Else
+      If FSel>0 Then Begin
+       PickSel;
+       If TryAccept Then Begin
+        Accept:=True;
+        Done:=True;
+       End;
+      End;
+      Else If(E.Key>32)and(E.Key<256)Then Begin
+       For I:=1 to FEntN do Begin
+        J:=(FSel+I-1)mod FEntN+1;
+        If UpCase(PS(FEnt[J])[1])=UpCase(Chr(E.Key))Then Begin
+         FSel:=J;
+         Break;
+        End;
+       End;
+      End;
+     End;
+     FileEnsure;
+     If(E.Key=kbUp)or(E.Key=kbDown)or(E.Key=kbPgUp)or(E.Key=kbPgDn)or(E.Key=kbHome)or(E.Key=kbEnd)Then PickSel;
+     If Not Done Then FileDrawList;
+    End
+     Else
+    Res:=GFormKey(FileForm,E.Key,E.Shift);
+   End;
+   evDown:Begin
+    If GDlgCloseHit(L,E.X,E.Y)Then Done:=True Else
+    If GuIn(E.X,E.Y,FLX1,FLY1,FLX2,FLY2)Then Begin
+     If Not FListFocus Then Begin
+      GFormBlur(FileForm);
+      FListFocus:=True;
+     End;
+     R:=FileRows;
+     If E.X>=FLX2-12 Then Begin
+      Case GuScrollHit(FLX2-12,FLY1,FLX2,FLY2,E.Y,FTop-1,R,MaxL(FEntN,1))of
+       1:Dec(FTop);
+       2:Dec(FTop,R);
+       4:Inc(FTop,R);
+       5:Inc(FTop);
+       3:FTop:=GuScrollPos(FLY1,FLY2,12,E.Y,R,MaxL(FEntN,1))+1;
+      End;
+      If FTop>FEntN-R+1 Then FTop:=FEntN-R+1;
+      If FTop<1 Then FTop:=1;
+     End
+      Else
+     Begin
+      I:=FTop+(E.Y-FLY1-2)div GuRowH;
+      If(I>=1)and(I<=FEntN)Then Begin
+       FSel:=I;
+       If E.Dbl Then Begin
+        If FEntDir[I]Then Begin
+         FileChDir(PS(FEnt[I]));
+         GuBegin;
+         FilePaint(L);
+         GuEnd;
+        End
+         Else
+        Begin
+         PickSel;
+         If TryAccept Then Begin
+          Accept:=True;
+          Done:=True;
+         End;
+        End;
+       End
+        Else
+       PickSel;
+      End;
+     End;
+     If Not Done Then FileDrawList;
+    End
+     Else
+    Begin
+     If FListFocus Then Begin
+      FListFocus:=False;
+      FileDrawList;
+     End;
+     Res:=GFormMouse(FileForm,E);
+    End;
+   End;
+  End;
+  If Not Done Then Begin
+   If Res=frAccept Then Res:=frCmd+cmOk;
+   If Res>=frCmd Then Case Res-frCmd of
+    cmOk:If TryAccept Then Begin
+     Accept:=True;
+     Done:=True;
+    End;
+    cmCancel:Done:=True;
+    cmBrowse:Begin
+     FileChDir('..');
+     GuBegin;
+     FilePaint(L);
+     GuEnd;
+    End;
+   End;
+   If Not Done and(GGet(FileNode,'FILTER')<>LastFlt)Then Begin
+    LastFlt:=GGet(FileNode,'FILTER');
+    FFilter:=LastFlt;
+    FileLoad;
+    FileEnsure;
+    FileDrawList;
+   End;
+  End;
+ Until Done;
+ GFormBlur(FileForm);
+ FileFree;
+ GDlgPop;
+ GFileDialog:=Accept;
+End;
+
+{ --- Visionneuse de texte --------------------------------------------- }
+
+Procedure VwFree;
+Var
+ I:LongInt;
+Begin
+ For I:=1 to VwN do FreePStr(VwL[I]);
+ VwN:=0;
+End;
+
+Procedure VwLoad(Const FileName:String);
+Var
+ F:Text;
+ S:String;
+Begin
+ VwFree;
+ VwTrunc:=False;
+ Assign(F,FileName);
+ {$I-}Reset(F);{$I+}
+ If IOResult<>0 Then Exit;
+ While Not EOF(F)do Begin
+  ReadLn(F,S);
+  If VwN>=MaxView Then Begin
+   VwTrunc:=True;
+   Break;
+  End;
+  Inc(VwN);
+  VwL[VwN]:=NewPStr(S);
+ End;
+ Close(F);
+End;
+
+Function VwRows:Integer;
+Begin
+ VwRows:=(VwY2-VwY1-4)div 11;
+End;
+
+Function VwCols:Integer;
+Begin
+ VwCols:=(VwX2-VwX1-20)div 8;
+End;
+
+Procedure VwDrawText;
+Var
+ R:LongInt;
+ I:LongInt;
+ S:String;
+Begin
+ GuBegin;
+ GuField(VwX1,VwY1,VwX2,VwY2,ucWhite);
+ For R:=0 to VwRows-1 do Begin
+  I:=VwTop+R;
+  If I>VwN Then Break;
+  S:=PS(VwL[I]);
+  S:=Copy(S,VwLeft+1,VwCols);
+  If(VwFind<>'')and(Pos(UpStr(VwFind),UpStr(PS(VwL[I])))>0)Then
+   GuBar(VwX1+1,VwY1+2+R*11,VwX2-14,VwY1+12+R*11,ucYellow);
+  GuText(VwX1+4,VwY1+4+R*11,S,ucBlack);
+ End;
+ GuScrollBar(VwX2-12,VwY1,VwX2,VwY2,VwTop-1,VwRows,MaxL(VwN,1));
+ GuEnd;
+End;
+
+Procedure VwPaint(L:Integer);
+Var
+ S:String;
+Begin
+ GuWindow(DlgX1[L],DlgY1[L],DlgX2[L],DlgY2[L],DlgTitle[L]);
+ VwDrawText;
+ GuButton(VwBtnX[1],DlgY2[L]-28,VwBtnX[1]+111,DlgY2[L]-8,Fr('Copier tout'),False,True);
+ GuButton(VwBtnX[2],DlgY2[L]-28,VwBtnX[2]+111,DlgY2[L]-8,Fr('Enregistrer...'),False,True);
+ GuButton(VwBtnX[3],DlgY2[L]-28,VwBtnX[3]+111,DlgY2[L]-8,Fr('Fermer'),False,True);
+ S:=IStr(VwN)+' ligne(s)';
+ If VwTrunc Then S:=S+Fr(' (tronque~)');
+ GuText(DlgX1[L]+12,DlgY2[L]-22,S,ucDark);
+End;
+
+Procedure GViewFile(Const Title,FileName:String);
+Var
+ L,I,R:Integer;
+ E:TGEvent;
+ Done:Boolean;
+ S:String;
+ F:Text;
+ J:LongInt;
+ Clip:PItem;
+
+ Procedure FindNext_;
+ Var
+  K:LongInt;
+ Begin
+  If VwFind=''Then Exit;
+  For K:=VwTop+1 to VwN do If Pos(UpStr(VwFind),UpStr(PS(VwL[K])))>0 Then Begin
+   VwTop:=K;
+   Exit;
+  End;
+  For K:=1 to VwTop do If Pos(UpStr(VwFind),UpStr(PS(VwL[K])))>0 Then Begin
+   VwTop:=K;
+   Exit;
+  End;
+ End;
+
+ Procedure Clamp;
+ Begin
+  If VwTop>VwN-VwRows+1 Then VwTop:=VwN-VwRows+1;
+  If VwTop<1 Then VwTop:=1;
+  If VwLeft<0 Then VwLeft:=0;
+  If VwLeft>200 Then VwLeft:=200;
+ End;
+
+ Procedure DoCmd(B:Integer);
+ Var
+  J:LongInt;
+ Begin
+  Case B of
+   1:Begin
+    Clip:=NIL;
+    For J:=1 to VwN do AddItem(Clip,0,PS(VwL[J]),'','','',0);
+    ClipSetLines(Clip);
+    FreeItems(Clip);
+   End;
+   2:Begin
+    S:='rapport.txt';
+    If GFileDialog('Enregistrer sous','TXT;LOG',True,S)Then Begin
+     Assign(F,S);
+     {$I-}Rewrite(F);{$I+}
+     If IOResult=0 Then Begin
+      For J:=1 to VwN do WriteLn(F,PS(VwL[J]));
+      Close(F);
+     End
+      Else
+     GError('Impossible de cre~er le fichier '+S);
+    End;
+   End;
+   3:Done:=True;
+  End;
+ End;
+
+Begin
+ VwLoad(FileName);
+ VwTop:=1;
+ VwLeft:=0;
+ VwFind:='';
+ L:=GDlgPush(dkText,GuW-24,GuH-24,Fr(Title));
+ VwX1:=DlgX1[L]+8;
+ VwY1:=DlgY1[L]+26;
+ VwX2:=DlgX2[L]-8;
+ VwY2:=DlgY2[L]-36;
+ For I:=1 to 3 do VwBtnX[I]:=DlgX2[L]-8-(4-I)*120+8;
+ GuBegin;
+ VwPaint(L);
+ GuEnd;
+ Done:=False;
+ Repeat
+  GuWait(E);
+  R:=VwRows;
+  Case E.What of
+   evKey:Case E.Key of
+    kbClosed,kbEsc,kbEnter:Done:=True;
+    kbUp:Dec(VwTop);
+    kbDown:Inc(VwTop);
+    kbPgUp:Dec(VwTop,R);
+    kbPgDn:Inc(VwTop,R);
+    kbHome,kbCtrlHome,kbCtrlPgUp:Begin
+     VwTop:=1;
+     VwLeft:=0;
+    End;
+    kbEnd,kbCtrlEnd,kbCtrlPgDn:VwTop:=VwN;
+    kbLeft:Dec(VwLeft,8);
+    kbRight:Inc(VwLeft,8);
+    3:DoCmd(1);
+    19:DoCmd(2);
+    6:Begin
+     S:=VwFind;
+     If GInputBox('Rechercher','Texte a` rechercher',S)Then Begin
+      VwFind:=S;
+      FindNext_;
+     End;
+    End;
+    kbF3:FindNext_;
+   End;
+   evDown:Begin
+    If GDlgCloseHit(L,E.X,E.Y)Then Done:=True Else
+    If GuIn(E.X,E.Y,VwX2-12,VwY1,VwX2,VwY2)Then Begin
+     Case GuScrollHit(VwX2-12,VwY1,VwX2,VwY2,E.Y,VwTop-1,R,MaxL(VwN,1))of
+      1:Dec(VwTop);
+      2:Dec(VwTop,R);
+      4:Inc(VwTop,R);
+      5:Inc(VwTop);
+      3:VwTop:=GuScrollPos(VwY1,VwY2,12,E.Y,R,MaxL(VwN,1))+1;
+     End;
+    End
+     Else
+    For I:=1 to 3 do If GuIn(E.X,E.Y,VwBtnX[I],DlgY2[L]-28,VwBtnX[I]+111,DlgY2[L]-8)Then DoCmd(I);
+   End;
+  End;
+  If Not Done Then Begin
+   Clamp;
+   GuBegin;
+   If E.What=evDown Then VwPaint(L)
+                    Else VwDrawText;
+   GuEnd;
+  End;
+ Until Done;
+ VwFree;
+ GDlgPop;
+End;
+
+{ --- Capture des sorties texte du moteur ----------------------------- }
+
+Var
+ GLogPath,GCapPath:String;
+ GLogOk:Boolean;
+
+Procedure GCapBegin;
+Begin
+ GCapPath:=GTempDir+'pmgcap.txt';
+ {$I-}Close(Output);{$I+}
+ If IOResult<>0 Then;
+ Assign(Output,GCapPath);
+ {$I-}Rewrite(Output);{$I+}
+ If IOResult<>0 Then;
+End;
+
+Procedure GCapEnd;
+Begin
+ {$I-}Close(Output);{$I+}
+ If IOResult<>0 Then;
+ Assign(Output,GLogPath);
+ {$I-}Append(Output);{$I+}
+ If IOResult<>0 Then Begin
+  {$I-}Rewrite(Output);{$I+}
+  If IOResult<>0 Then;
+ End;
+End;
+
+ { Affiche la sortie capturee }
+Procedure GCapShow(Const Title:String);
+Begin
+ GViewFile(Title,GCapPath);
+End;
+
+{ --- Graphiques plein ecran ------------------------------------------- }
+
+Procedure GChartCell(K,X1,Y1,X2,Y2:Integer;Detail:Boolean);
+Begin
+ GrBackend:=gbBgi;
+ GrCW:=8;
+ GrCH:=10;
+ PrepChart(K,MaxL((X2-X1)div 6,10),Detail);
+ DrawChart(X1,Y1,X2-X1+1,Y2-Y1+1);
+End;
+
+Procedure ChartPaint(L:Integer);
+Var
+ K,C,R,CW,CH,X,Y:Integer;
+ S:String;
+Begin
+ GuBar(0,0,GuW-1,GuH-1,ucWhite);
+ GuBar(0,0,GuW-1,17,ucBlue);
+ If ChZoom=0 Then S:=Fr('Graphiques - 1 a` 6 : agrandir un graphique, E~chap : fermer')
+             Else S:=Fr(ChartName[ChZoom]+' - Gauche/Droite : graphique pre~ce~dent/suivant, 0 : tous, E~chap : fermer');
+ GuTextFit(6,5,GuW-30,S,ucWhite);
+ GuButton(GuW-17,2,GuW-4,15,'',False,True);
+ GuLine(GuW-14,5,GuW-7,12,ucBlack);
+ GuLine(GuW-14,12,GuW-7,5,ucBlack);
+ If ChZoom>0 Then GChartCell(ChZoom,4,22,GuW-5,GuH-5,True)
+  Else
+ Begin
+  If GuW>=GuH Then C:=3
+              Else C:=2;
+  R:=(gkLast+C-1)div C;
+  CW:=(GuW-4)div C;
+  CH:=(GuH-22)div R;
+  For K:=1 to gkLast do Begin
+   X:=2+((K-1)mod C)*CW;
+   Y:=20+((K-1)div C)*CH;
+   GChartCell(K,X+2,Y+2,X+CW-3,Y+CH-3,False);
+   GuRect(X+1,Y+1,X+CW-2,Y+CH-2,ucLight);
+   GuText(X+6,Y+CH-14,IStr(K),ucDark);
+  End;
+ End;
+End;
+
+Procedure GChartLoop(L:Integer);
+Var
+ C,R,CW,CH,K:Integer;
+ E:TGEvent;
+ Done:Boolean;
+Begin
+ GuBegin;
+ ChartPaint(L);
+ GuEnd;
+ Done:=False;
+ Repeat
+  GuWait(E);
+  K:=-1;
+  Case E.What of
+   evKey:Case E.Key of
+    kbClosed,kbEsc,kbEnter:Done:=True;
+    Ord('0'),kbHome:K:=0;
+    Ord('1')..Ord('6'):K:=E.Key-Ord('0');
+    kbRight,kbDown,kbPgDn,32:Begin
+     K:=ChZoom+1;
+     If K>gkLast Then K:=1;
+    End;
+    kbLeft,kbUp,kbPgUp:Begin
+     K:=ChZoom-1;
+     If K<1 Then K:=gkLast;
+    End;
+   End;
+   evDown:If GuIn(E.X,E.Y,GuW-17,2,GuW-4,15)Then Done:=True Else
+    If ChZoom>0 Then K:=0
+     Else
+    Begin
+     If GuW>=GuH Then C:=3
+                 Else C:=2;
+     R:=(gkLast+C-1)div C;
+     CW:=(GuW-4)div C;
+     CH:=(GuH-22)div R;
+     If E.Y>=20 Then Begin
+      K:=((E.X-2)div CW)+((E.Y-20)div CH)*C+1;
+      If(K<1)or(K>gkLast)Then K:=-1;
+     End;
+    End;
+  End;
+  If(K>=0)and Not Done Then Begin
+   ChZoom:=K;
+   GuBegin;
+   ChartPaint(L);
+   GuEnd;
+  End;
+ Until Done;
+End;
+
+Procedure GChartScreen(First:Integer);
+Var
+ L:Integer;
+Begin
+ If Not HaveResults or(SampleCount=0)Then Begin
+  GInfo('Aucun re~sultat a` afficher : de~marrez d''abord le test.');
+  Exit;
+ End;
+ ChZoom:=First;
+ L:=GDlgPush(dkChart,GuW,GuH,'');
+ GChartLoop(L);
+ GDlgPop;
+End;
+
+ { Graphiques demandes depuis la ligne de commande (/GRAPH) }
+Procedure GuiShowCharts;
+Begin
+ If GuiActive Then Begin
+  GChartScreen(0);
+  Exit;
+ End;
+ If Not GuOpen Then Begin
+  PrintConsoleCharts;
+  Exit;
+ End;
+ ChZoom:=0;
+ GChartLoop(0);
+ GuCloseGraph;
+End;
+
+{ --- Redessin de la pile des boites ---------------------------------- }
+
+Procedure GDlgPaint(L:Integer);
+Begin
+ Case DlgK[L]of
+  dkMsg:MsgPaint(L);
+  dkForm:FormDlgPaint(L);
+  dkFile:FilePaint(L);
+  dkText:VwPaint(L);
+  dkChart:ChartPaint(L);
+ End;
+End;
+
+Procedure GDlgPaintAll;
+Var
+ L:Integer;
+Begin
+ For L:=1 to DlgN do GDlgPaint(L);
+End;
+
+{ -------------------------------------------------------------------
+  Interface graphique : commandes, annulation, presse-papiers,
+  execution du test et boucle principale
+  ------------------------------------------------------------------- }
+
+Const
+ {$IFDEF FPC}
+ MaxUndo=40;
+ {$ELSE}
+ MaxUndo=6;
+ {$ENDIF}
+ MaxRecent=6;
+
+Var
+ GUndoT,GRedoT:Array[1..MaxUndo] of PGNode;
+ GUndoS,GRedoS:Array[1..MaxUndo] of Integer;
+ GUndoN,GRedoN:Integer;
+ GRecent:Array[1..MaxRecent] of String;
+ GRecentN:Integer;
+ GQuit:Boolean;
+ GFindText:String;
+ GFindCase:Boolean;
+ GLastRefresh:Real;
+ GPumpBusy:Boolean;
+ GSaveOvThreads,GSaveOvLoops,GSaveOvRampUp,GSaveOvDuration:LongInt;
+ GUserNoTimers:Boolean;
+ GDragNode:PGNode;
+ GDragX,GDragY:Integer;
+ GDragging:Boolean;
+
+{ --- Annulation (copies completes de l'arbre) ------------------------- }
+
+Procedure GStackPush(Var T:Array of PGNode;Var S:Array of Integer;Var N:Integer;Node:PGNode;Sel:Integer);
+Var
+ I:Integer;
+Begin
+ If N>=MaxUndo Then Begin
+  GFree(T[0]);
+  For I:=0 to N-2 do Begin
+   T[I]:=T[I+1];
+   S[I]:=S[I+1];
+  End;
+  Dec(N);
+ End;
+ T[N]:=Node;
+ S[N]:=Sel;
+ Inc(N);
+End;
+
+Procedure GStackClear(Var T:Array of PGNode;Var N:Integer);
+Var
+ I:Integer;
+Begin
+ For I:=0 to N-1 do GFree(T[I]);
+ N:=0;
+End;
+
+Procedure GUndoPush;
+Begin
+ If GRoot=NIL Then Exit;
+ GStackPush(GUndoT,GUndoS,GUndoN,GClone(GRoot),GPreIndex(GSel));
+ GStackClear(GRedoT,GRedoN);
+ GSnapNode:=NIL;
+End;
+
+Procedure GUndoClear;
+Begin
+ GStackClear(GUndoT,GUndoN);
+ GStackClear(GRedoT,GRedoN);
+ GSnapNode:=NIL;
+End;
+
+Procedure GMarkModified;
+Begin
+ GModified:=True;
+End;
+
+Procedure GRestore(Var T:Array of PGNode;Var S:Array of Integer;Var N:Integer;
+                   Var OT:Array of PGNode;Var OS:Array of Integer;Var ONum:Integer);
+Var
+ Sel:Integer;
+Begin
+ If N=0 Then Exit;
+ GFormBlur(PanelForm);
+ MemoFree;
+ If GFocus=1 Then GFocus:=0;
+ GStackPush(OT,OS,ONum,GRoot,GPreIndex(GSel));
+ Dec(N);
+ GRoot:=T[N];
+ Sel:=S[N];
+ T[N]:=NIL;
+ GSel:=NIL;
+ GModified:=True;
+ GSelect(GPreNode(Sel));
+ GRedrawAll;
+End;
+
+Procedure GUndo;
+Begin
+ GRestore(GUndoT,GUndoS,GUndoN,GRedoT,GRedoS,GRedoN);
+End;
+
+Procedure GRedo;
+Begin
+ GRestore(GRedoT,GRedoS,GRedoN,GUndoT,GUndoS,GUndoN);
+End;
+
+{ --- Plan courant ------------------------------------------------------ }
+
+Procedure GSetRoot(N:PGNode);
+Begin
+ GFormBlur(PanelForm);
+ MemoFree;
+ GFocus:=0;
+ GUndoClear;
+ If GRoot<>NIL Then GFree(GRoot);
+ GRoot:=N;
+ GSel:=NIL;
+ GTreeTop:=1;
+ GModified:=False;
+ GSelect(GRoot);
+End;
+
+Function GT(P:PGNode;T:Integer;Const Props:String):PGNode;
+Var
+ N:PGNode;
+Begin
+ N:=GFromTpl(T);
+ If Props<>''Then GSetProps(N,Props);
+ If P<>NIL Then GAppend(P,N);
+ GT:=N;
+End;
+
+Function GNewPlan(Const Name:String):PGNode;
+Var
+ R:PGNode;
+Begin
+ R:=GNew(nkPlan);
+ GSet(R,'NAME',Name);
+ GAppend(R,GNew(nkCookies));
+ GNewPlan:=R;
+End;
+
+Procedure GStdListeners(R:PGNode);
+Begin
+ GT(R,34,'');
+ GT(R,35,'');
+ GT(R,36,'');
+ GT(R,37,'');
+End;
+
+Function GTplPlan(K:Integer):PGNode;
+Var
+ R,G,H,X:PGNode;
+ S:String;
+Begin
+ Case K of
+  1:Begin
+   R:=GNewPlan('Test d''une URL');
+   G:=GT(R,1,'NAME=Utilisateurs|THREADS=10|RAMPUP=10|LOOPS=10');
+   H:=GT(G,2,'NAME=Page d''accueil|URL=http://localhost/');
+   GT(H,26,'');
+   GT(G,19,'TIMERDELAY=500');
+   GStdListeners(R);
+  End;
+  2:Begin
+   R:=GNewPlan('Test d''un site Web');
+   GT(R,16,'BASEURL=http://localhost|TIMEOUT=30000|CONNECTTIMEOUT=10000');
+   GT(R,14,'');
+   G:=GT(R,1,'NAME=Visiteurs|THREADS=20|RAMPUP=20|LOOPS=5');
+   X:=GT(G,8,'NAME=Parcours du site');
+   H:=GT(X,2,'NAME=Accueil|URL=/');
+   GT(H,26,'');
+   H:=GT(X,2,'NAME=Produits|URL=/produits');
+   GT(H,26,'');
+   H:=GT(X,2,'NAME=Contact|URL=/contact');
+   GT(H,26,'');
+   GT(G,20,'TIMERDELAY=500|TIMERRANGE=1500');
+   GStdListeners(R);
+   GT(R,39,'');
+  End;
+  3:Begin
+   R:=GNewPlan('Test d''une API REST');
+   GT(R,16,'BASEURL=http://localhost:8080|TIMEOUT=10000|CONNECTTIMEOUT=5000');
+   X:=GT(R,14,'');
+   GDelKey(X,'HEADER');
+   GAddProp(X,'HEADER','Accept: application/json',False);
+   GAddProp(X,'HEADER','Content-Type: application/json',False);
+   X:=GT(R,17,'');
+   GDelKey(X,'VAR');
+   GAddProp(X,'VAR','utilisateur=demo',False);
+   GAddProp(X,'VAR','motdepasse=secret',False);
+   G:=GT(R,1,'NAME=Clients de l''API|THREADS=5|RAMPUP=5|LOOPS=20');
+   X:=GT(G,13,'NAME=Authentification');
+   S:='{"user":"${utilisateur}","password":"${motdepasse}"}';
+   H:=GT(X,2,'NAME=Connexion|METHOD=POST|URL=/api/login');
+   GSet(H,'BODY',S);
+   GT(H,26,'');
+   GT(H,32,'');
+   H:=GT(G,2,'NAME=Liste des elements|URL=/api/items');
+   X:=GNew(nkHeaders);
+   GAddProp(X,'HEADER','Authorization: Bearer ${jeton}',False);
+   GAppend(H,X);
+   GT(H,26,'');
+   GT(H,28,'VALUE=500');
+   GT(G,19,'TIMERDELAY=200');
+   GStdListeners(R);
+  End;
+  Else Begin
+   R:=GNewPlan('Plan de test');
+   GT(R,34,'');
+  End;
+ End;
+ GTplPlan:=R;
+End;
+
+{ --- Fichiers recents et preferences --------------------------------- }
+
+Procedure GRecentMenu;
+Var
+ I:Integer;
+ S:String;
+Begin
+ MCount[mnRecent]:=GRecentN;
+ For I:=1 to GRecentN do Begin
+  S:=GRecent[I];
+  If Length(S)>40 Then S:='...'+Copy(S,Length(S)-36,37);
+  MItems^[MFirst[mnRecent]+I-1].Text:=IStr(I)+' '+S;
+ End;
+End;
+
+Procedure GRecentAdd(Const Name:String);
+Var
+ I,J:Integer;
+Begin
+ If Name=''Then Exit;
+ J:=0;
+ For I:=1 to GRecentN do If UpStr(GRecent[I])=UpStr(Name)Then J:=I;
+ If J=0 Then Begin
+  If GRecentN<MaxRecent Then Inc(GRecentN);
+  J:=GRecentN;
+ End;
+ For I:=J downto 2 do GRecent[I]:=GRecent[I-1];
+ GRecent[1]:=Name;
+ GRecentMenu;
+End;
+
+Function GIniPath:String;
+Var
+ S:String;
+Begin
+ {$IFDEF WINDOWS}
+ S:=GetEnv('APPDATA');
+ If S<>''Then Begin
+  GIniPath:=S+'\PMETER.INI';
+  Exit;
+ End;
+ {$ENDIF}
+ {$IFDEF UNIX}
+ S:=GetEnv('HOME');
+ If S<>''Then Begin
+  GIniPath:=S+'/.pmeter.ini';
+  Exit;
+ End;
+ {$ENDIF}
+ S:=GDirOf(ParamStr(0));
+ GIniPath:=S+'PMETER.INI';
+End;
+
+Procedure GLoadPrefs;
+Var
+ F:Text;
+ L,K,V:String;
+Begin
+ OptToolbar:=True;
+ OptOpenHtml:=False;
+ OptKeepBody:=True;
+ OptConfirm:=True;
+ OptMaxCap:=MaxCap;
+ GSplit:=0;
+ GRecentN:=0;
+ Assign(F,GIniPath);
+ {$I-}Reset(F);{$I+}
+ If IOResult=0 Then Begin
+  While Not EOF(F)do Begin
+   ReadLn(F,L);
+   If SplitAt(L,'=',K,V)Then Begin
+    K:=UpStr(Trim(K));
+    V:=Trim(V);
+    If K='TOOLBAR'Then OptToolbar:=StrToBool(V,True) Else
+    If K='OPENHTML'Then OptOpenHtml:=StrToBool(V,False) Else
+    If K='KEEPBODY'Then OptKeepBody:=StrToBool(V,True) Else
+    If K='CONFIRM'Then OptConfirm:=StrToBool(V,True) Else
+    If K='MAXCAP'Then OptMaxCap:=StrToLong(V,MaxCap) Else
+    If K='SPLIT'Then GSplit:=StrToLong(V,0) Else
+    If(K='RECENT')and(GRecentN<MaxRecent)and(V<>'')Then Begin
+     Inc(GRecentN);
+     GRecent[GRecentN]:=V;
+    End;
+   End;
+  End;
+  Close(F);
+ End;
+ If(OptMaxCap<1)or(OptMaxCap>MaxCap)Then OptMaxCap:=MaxCap;
+End;
+
+Procedure GSavePrefs;
+Var
+ F:Text;
+ I:Integer;
+Begin
+ Assign(F,GIniPath);
+ {$I-}Rewrite(F);{$I+}
+ If IOResult<>0 Then Exit;
+ WriteLn(F,'[PMETER]');
+ WriteLn(F,'TOOLBAR=',BoolStr(OptToolbar));
+ WriteLn(F,'OPENHTML=',BoolStr(OptOpenHtml));
+ WriteLn(F,'KEEPBODY=',BoolStr(OptKeepBody));
+ WriteLn(F,'CONFIRM=',BoolStr(OptConfirm));
+ WriteLn(F,'MAXCAP=',OptMaxCap);
+ WriteLn(F,'SPLIT=',GSplit);
+ For I:=1 to GRecentN do WriteLn(F,'RECENT=',GRecent[I]);
+ {$I-}Close(F);{$I+}
+ If IOResult<>0 Then;
+End;
+
+{ --- Compilation de l'arbre en plan executable ----------------------- }
+
+Function GCompile(Root:PGNode;ShowAll:Boolean):Boolean;
+Var
+ Tmp:String;
+ Ok:Boolean;
+ Err:Integer;
+Begin
+ Tmp:=GTempDir+'pmgui.pmt';
+ GCompile:=False;
+ If Not GWriteFile(Tmp,Root)Then Begin
+  GError('Impossible d''e~crire le fichier temporaire '+Tmp);
+  Exit;
+ End;
+ GCapBegin;
+ ClearPlan;
+ Ok:=LoadPlanPMT(Tmp);
+ Err:=0;
+ If Ok Then Begin
+  ApplyVarOverrides;
+  Err:=ValidatePlan;
+  If GFileName<>''Then PlanFile:=GFileName;
+  If ShowAll Then Begin
+   WriteLn;
+   PrintPlan;
+   WriteLn;
+   If Err=0 Then WriteLn('Le plan ne contient aucune erreur.')
+            Else WriteLn(Err,' erreur(s) dans le plan.');
+  End;
+ End;
+ GCapEnd;
+ If Not Ok or(Err>0)Then Begin
+  GCapShow('Erreurs dans le plan de test');
+  Exit;
+ End;
+ If ShowAll Then GCapShow('Ve~rification du plan de test');
+ GCompile:=True;
+End;
+
+{ --- Ouverture et enregistrement ------------------------------------- }
+
+Function GSaveTo(Const Name:String):Boolean;
+Begin
+ GSaveTo:=False;
+ If GExtOf(Name)='JMX'Then Begin
+  If Not GCompile(GRoot,False)Then Exit;
+  If Not ExportJMX(Name)Then Begin
+   GError('Impossible d''exporter le plan vers '+Name);
+   Exit;
+  End;
+  GSetStatus(Fr('Plan exporte~ au format JMeter : ')+Name);
+  GSaveTo:=True;
+  Exit;
+ End;
+ If Not GWriteFile(Name,GRoot)Then Begin
+  GError('Impossible d''enregistrer le fichier '+Name);
+  Exit;
+ End;
+ GFileName:=Name;
+ GModified:=False;
+ GRecentAdd(Name);
+ GSetStatus(Fr('Plan enregistre~ : ')+Name);
+ GStatus:='';
+ GSaveTo:=True;
+End;
+
+Function GSave(AsNew:Boolean):Boolean;
+Var
+ S:String;
+Begin
+ GSave:=False;
+ S:=GFileName;
+ If AsNew or(S='')Then Begin
+  If S=''Then S:='plan.pmt';
+  If Not GFileDialog('Enregistrer le plan de test','PMT;JMX',True,S)Then Exit;
+ End;
+ GSave:=GSaveTo(S);
+ GDrawStatus;
+End;
+
+Function GConfirmSave:Boolean;
+Begin
+ GConfirmSave:=True;
+ If Not GModified Then Exit;
+ Case GMsgBox('Plan modifie~','Le plan de test a e~te~ modifie~.|Voulez-vous enregistrer les modifications ?',
+              mbYesNoCancel)of
+  cmYes:GConfirmSave:=GSave(False);
+  cmNo:;
+  Else GConfirmSave:=False;
+ End;
+End;
+
+Function GLoadTree(Const Name:String):PGNode;
+Var
+ Tmp:String;
+ Ok:Boolean;
+Begin
+ GLoadTree:=NIL;
+ If Not GFileExists(Name)Then Begin
+  GError('Fichier introuvable :|'+Name);
+  Exit;
+ End;
+ If GExtOf(Name)='JMX'Then Begin
+  Tmp:=GTempDir+'pmimport.pmt';
+  GCapBegin;
+  ClearPlan;
+  Ok:=LoadPlan(Name);
+  If Ok Then Ok:=SavePlanPMT(Tmp);
+  GCapEnd;
+  If Not Ok Then Begin
+   GCapShow('Importation du fichier JMeter');
+   Exit;
+  End;
+  GLoadTree:=GReadFile(Tmp);
+ End
+  Else
+ Begin
+  GLoadTree:=GReadFile(Name);
+ End;
+End;
+
+Procedure GOpenFile(Const Name:String);
+Var
+ N:PGNode;
+ S:String;
+Begin
+ N:=GLoadTree(Name);
+ If N=NIL Then Begin
+  GRedrawAll;
+  Exit;
+ End;
+ GSetRoot(N);
+ GRecentAdd(Name);
+ If GExtOf(Name)='JMX'Then Begin
+  S:=Copy(Name,1,Length(Name)-3)+'pmt';
+  GFileName:=S;
+  GModified:=True;
+  GStatus:=Fr('Plan JMeter importe~ : ')+Name;
+ End
+  Else
+ Begin
+  GFileName:=Name;
+  GStatus:='';
+ End;
+ GRedrawAll;
+ GStatus:='';
+End;
+
+Procedure GOpen;
+Var
+ S:String;
+Begin
+ If Not GConfirmSave Then Exit;
+ S:=GFileName;
+ If GFileDialog('Ouvrir un plan de test','PMT;JMX',False,S)Then GOpenFile(S)
+                                                         Else GRedrawAll;
+End;
+
+Procedure GMerge;
+Var
+ S:String;
+ N,C,D:PGNode;
+ Cnt:Integer;
+Begin
+ S:='';
+ If Not GFileDialog('Fusionner un plan de test','PMT;JMX',False,S)Then Exit;
+ N:=GLoadTree(S);
+ If N=NIL Then Exit;
+ GUndoPush;
+ Cnt:=0;
+ C:=N^.First;
+ While C<>NIL do Begin
+  D:=C^.Next;
+  If GCanContain(GRoot,C^.Kind,NIL)Then Begin
+   GUnlink(C);
+   GAppend(GRoot,C);
+   Inc(Cnt);
+  End;
+  C:=D;
+ End;
+ GFree(N);
+ GMarkModified;
+ GSelect(GSel);
+ GRedrawAll;
+ GInfo(IStr(Cnt)+Fr(' e~le~ment(s) ajoute~(s) au plan.'));
+End;
+
+{ --- Arbre : ajout, presse-papiers, deplacements --------------------- }
+
+ { Parent qui recevra un nouvel element de type K a partir de la
+   selection : la selection elle-meme, son parent ou un ancetre }
+Function GAddParent(K:Byte):PGNode;
+Var
+ P:PGNode;
+Begin
+ GAddParent:=NIL;
+ P:=GSel;
+ While P<>NIL do Begin
+  If GCanContain(P,K,NIL)Then Begin
+   GAddParent:=P;
+   Exit;
+  End;
+  P:=P^.Parent;
+ End;
+End;
+
+Procedure GInsertNode(N:PGNode);
+Var
+ P:PGNode;
+Begin
+ P:=GAddParent(N^.Kind);
+ If P=NIL Then Begin
+  GFree(N);
+  GError('Cet e~le~ment ne peut pas e^tre ajoute~ a` cet endroit.');
+  Exit;
+ End;
+ GUndoPush;
+ If(GSel<>P)and(GSel^.Parent=P)Then GInsertAfter(GSel,N)
+                                Else GAppend(P,N);
+ P^.Open:=True;
+ GMarkModified;
+ GSelect(N);
+ GRedrawAll;
+End;
+
+Procedure GAddTpl(T:Integer);
+Begin
+ GInsertNode(GFromTpl(T));
+End;
+
+Procedure GWrapTpl(T:Integer);
+Var
+ C,S:PGNode;
+Begin
+ S:=GSel;
+ If(S=NIL)or Not GIsStep(S^.Kind)or Not GCanContain(S^.Parent,TplKind[T],NIL)Then Exit;
+ GUndoPush;
+ C:=GFromTpl(T);
+ GInsertAfter(S,C);
+ GUnlink(S);
+ GAppend(C,S);
+ C^.Open:=True;
+ GMarkModified;
+ GSelect(C);
+ GRedrawAll;
+End;
+
+ { Representation texte d'un sous-arbre (presse-papiers du systeme) }
+Procedure GNodeText(N:PGNode;D:Integer;Var L:PItem);
+Var
+ P:PItem;
+ C:PGNode;
+ S:String;
+Begin
+ S:='';
+ While Length(S)<D*2 do S:=S+' ';
+ If N^.Off Then AddItem(L,0,S+'['+GKindName(N^.Kind)+'] '+GLabel(N)+' (desactive)','','','',0)
+           Else AddItem(L,0,S+'['+GKindName(N^.Kind)+'] '+GLabel(N),'','','',0);
+ P:=N^.Props;
+ While P<>NIL do Begin
+  If P^.Off Then AddItem(L,0,S+'  -'+PS(P^.A)+'='+PS(P^.B),'','','',0)
+            Else AddItem(L,0,S+'  '+PS(P^.A)+'='+PS(P^.B),'','','',0);
+  P:=P^.Next;
+ End;
+ C:=N^.First;
+ While C<>NIL do Begin
+  GNodeText(C,D+1,L);
+  C:=C^.Next;
+ End;
+End;
+
+Procedure GCopyNode;
+Var
+ L:PItem;
+Begin
+ If GSel=NIL Then Exit;
+ If GClipNode<>NIL Then GFree(GClipNode);
+ GClipNode:=GClone(GSel);
+ L:=NIL;
+ GNodeText(GSel,0,L);
+ ClipSetLines(L);
+ FreeItems(L);
+ GSetStatus(Fr('Copie~ : ')+Fr(GLabel(GSel)));
+ GStatus:='';
+End;
+
+Procedure GDeleteNode(Ask:Boolean);
+Var
+ N,S:PGNode;
+Begin
+ N:=GSel;
+ If(N=NIL)or(N=GRoot)Then Exit;
+ If Ask and OptConfirm Then
+  If GMsgBox('Supprimer','Supprimer l''e~le~ment "'+GLabel(N)+'"'+Copy(' et ses enfants',1,
+             16*Ord(N^.First<>NIL))+' ?',mbYesNo)<>cmYes Then Exit;
+ GUndoPush;
+ GFormBlur(PanelForm);
+ MemoFree;
+ If GFocus=1 Then GFocus:=0;
+ S:=N^.Next;
+ If S=NIL Then S:=GPrev(N);
+ If S=NIL Then S:=N^.Parent;
+ GUnlink(N);
+ GFree(N);
+ GSel:=NIL;
+ GMarkModified;
+ GSelect(S);
+ GRedrawAll;
+End;
+
+Procedure GCutNode;
+Begin
+ If(GSel=NIL)or(GSel=GRoot)Then Exit;
+ GCopyNode;
+ GDeleteNode(False);
+End;
+
+Function GPasteParent:PGNode;
+Begin
+ If GClipNode=NIL Then GPasteParent:=NIL
+                  Else GPasteParent:=GAddParent(GClipNode^.Kind);
+End;
+
+Procedure GPasteNode;
+Begin
+ If GClipNode=NIL Then Exit;
+ GInsertNode(GClone(GClipNode));
+End;
+
+Procedure GDupNode;
+Var
+ N:PGNode;
+Begin
+ If(GSel=NIL)or(GSel=GRoot)Then Exit;
+ If Not GCanContain(GSel^.Parent,GSel^.Kind,NIL)Then Exit;
+ GUndoPush;
+ N:=GClone(GSel);
+ GInsertAfter(GSel,N);
+ GMarkModified;
+ GSelect(N);
+ GRedrawAll;
+End;
+
+Function GHasName(N:PGNode):Boolean;
+Begin
+ GHasName:=(N<>NIL)and((N^.Kind in[nkPlan,nkGroup,nkListener])or GIsStep(N^.Kind));
+End;
+
+Procedure GRename;
+Var
+ S:String;
+Begin
+ If Not GHasName(GSel)Then Exit;
+ S:=GGet(GSel,'NAME');
+ If GInputBox('Renommer','Nouveau nom',S)and(S<>GGet(GSel,'NAME'))Then Begin
+  GUndoPush;
+  GSet(GSel,'NAME',S);
+  GMarkModified;
+  GSelect(GSel);
+ End;
+ GRedrawAll;
+End;
+
+Procedure GToggle;
+Begin
+ If(GSel=NIL)or(GSel=GRoot)Then Exit;
+ GUndoPush;
+ GSel^.Off:=Not GSel^.Off;
+ GMarkModified;
+ GuBegin;
+ GDrawTree;
+ GDrawPanel;
+ GDrawStatus;
+ GuEnd;
+End;
+
+Procedure GMoveNode(Dir:Integer);
+Var
+ N,P:PGNode;
+Begin
+ N:=GSel;
+ If(N=NIL)or(N=GRoot)Then Exit;
+ If Dir<0 Then Begin
+  P:=GPrev(N);
+  If P=NIL Then Exit;
+  GUndoPush;
+  GUnlink(N);
+  GInsertBefore(P,N);
+ End
+  Else
+ Begin
+  P:=N^.Next;
+  If P=NIL Then Exit;
+  GUndoPush;
+  GUnlink(N);
+  GInsertAfter(P,N);
+ End;
+ GMarkModified;
+ GSelect(N);
+ GDrawStatus;
+End;
+
+ { Deplacement par glisser-deposer : vers l'interieur de T ou apres T }
+Function GDropOk(N,T:PGNode;Var Inside:Boolean):Boolean;
+Begin
+ GDropOk:=False;
+ Inside:=False;
+ If(N=NIL)or(T=NIL)or(N=T)or(N=GRoot)or GIsAncestor(N,T)Then Exit;
+ If GCanContain(T,N^.Kind,N)Then Begin
+  Inside:=True;
+  GDropOk:=True;
+ End
+  Else
+ If(T^.Parent<>NIL)and GCanContain(T^.Parent,N^.Kind,N)Then GDropOk:=True;
+End;
+
+Procedure GDropNode(N,T:PGNode);
+Var
+ Inside:Boolean;
+Begin
+ If Not GDropOk(N,T,Inside)Then Exit;
+ GUndoPush;
+ GUnlink(N);
+ If Inside Then Begin
+  GAppend(T,N);
+  T^.Open:=True;
+ End
+  Else
+ GInsertAfter(T,N);
+ GMarkModified;
+ GSelect(N);
+ GRedrawAll;
+End;
+
+Procedure GExpandAll(Open:Boolean);
+
+ Procedure Walk(P:PGNode);
+ Var
+  C:PGNode;
+ Begin
+  P^.Open:=Open or(P=GRoot);
+  C:=P^.First;
+  While C<>NIL do Begin
+   Walk(C);
+   C:=C^.Next;
+  End;
+ End;
+
+Begin
+ If GRoot=NIL Then Exit;
+ Walk(GRoot);
+ If Not Open Then GSel:=GRoot;
+ GSelect(GSel);
+ GDrawTree;
+End;
+
+{ --- Recherche et remplacement --------------------------------------- }
+
+Function GMatch(Const S:String):Boolean;
+Begin
+ If GFindCase Then GMatch:=Pos(GFindText,S)>0
+              Else GMatch:=Pos(UpStr(GFindText),UpStr(S))>0;
+End;
+
+Function GNodeMatch(N:PGNode):Boolean;
+Var
+ P:PItem;
+Begin
+ GNodeMatch:=True;
+ If GMatch(GLabel(N))Then Exit;
+ P:=N^.Props;
+ While P<>NIL do Begin
+  If GMatch(PS(P^.B))Then Exit;
+  P:=P^.Next;
+ End;
+ GNodeMatch:=False;
+End;
+
+Function GMarkAll:Integer;
+Var
+ C:Integer;
+
+ Procedure Walk(P:PGNode);
+ Var
+  Q:PGNode;
+ Begin
+  P^.Mark:=(GFindText<>'')and GNodeMatch(P);
+  If P^.Mark Then Begin
+   Inc(C);
+   Q:=P^.Parent;
+   While Q<>NIL do Begin
+    Q^.Open:=True;
+    Q:=Q^.Parent;
+   End;
+  End;
+  Q:=P^.First;
+  While Q<>NIL do Begin
+   Walk(Q);
+   Q:=Q^.Next;
+  End;
+ End;
+
+Begin
+ C:=0;
+ If GRoot<>NIL Then Walk(GRoot);
+ GMarkAll:=C;
+End;
+
+Function GNodeCount(N:PGNode):Integer;
+Var
+ C:PGNode;
+ R:Integer;
+Begin
+ R:=1;
+ C:=N^.First;
+ While C<>NIL do Begin
+  Inc(R,GNodeCount(C));
+  C:=C^.Next;
+ End;
+ GNodeCount:=R;
+End;
+
+Procedure GFindNext;
+Var
+ I,K,Total_:Integer;
+ N:PGNode;
+Begin
+ If GFindText=''Then Exit;
+ K:=GPreIndex(GSel);
+ Total_:=GNodeCount(GRoot);
+ For I:=1 to Total_ do Begin
+  N:=GPreNode((K+I-1)mod Total_+1);
+  If N^.Mark Then Begin
+   GSelect(N);
+   GSetStatus(Fr('Trouve~ : ')+Fr(GLabel(N)));
+   GStatus:='';
+   Exit;
+  End;
+ End;
+ GSetStatus(Fr('Aucun e~le~ment ne contient "')+GFindText+'"');
+ GStatus:='';
+End;
+
+Procedure GFind;
+Var
+ N:Integer;
+Begin
+ DlgBegin;
+ DlgSet('FIND',GFindText);
+ DlgSet('CASE',BoolStr(GFindCase));
+ GAddField(DlgForm,fkText,'Texte a` rechercher','FIND','');
+ GAddField(DlgForm,fkCheck,'Respecter la casse','CASE','0');
+ GAddField(DlgForm,fkNote,'','','La recherche porte sur les noms et sur toutes les proprie~te~s des e~le~ments. '+
+           'Les e~le~ments trouve~s sont surligne~s ; F3 passe au suivant.');
+ DlgButtons('Rechercher');
+ If GDlgForm('Rechercher',480)<>cmOk Then Exit;
+ GFindText:=DlgVal('FIND');
+ GFindCase:=DlgBool('CASE');
+ N:=GMarkAll;
+ GBuildVis;
+ GRedrawAll;
+ If N=0 Then GInfo('Aucun e~le~ment ne contient "'+GFindText+'".')
+        Else GFindNext;
+End;
+
+Function ReplaceCI(S:String;Const Old,New:String;CaseS:Boolean;Var Cnt:Integer):String;
+Var
+ R,U,UO:String;
+ P:Integer;
+Begin
+ R:='';
+ If Old=''Then Begin
+  ReplaceCI:=S;
+  Exit;
+ End;
+ If CaseS Then UO:=Old
+          Else UO:=UpStr(Old);
+ Repeat
+  If CaseS Then U:=S
+           Else U:=UpStr(S);
+  P:=Pos(UO,U);
+  If P>0 Then Begin
+   R:=R+Copy(S,1,P-1)+New;
+   Delete(S,1,P+Length(Old)-1);
+   Inc(Cnt);
+  End;
+ Until(P=0)or(Length(R)>=255);
+ ReplaceCI:=Copy(R+S,1,255);
+End;
+
+Procedure GReplace;
+Var
+ Old,New:String;
+ Cnt:Integer;
+ CaseS:Boolean;
+
+ Procedure Walk(N:PGNode);
+ Var
+  P:PItem;
+  C:PGNode;
+  Before:Integer;
+  S:String;
+ Begin
+  P:=N^.Props;
+  While P<>NIL do Begin
+   Before:=Cnt;
+   S:=ReplaceCI(PS(P^.B),Old,New,CaseS,Cnt);
+   If Cnt<>Before Then SetPStr(P^.B,S);
+   P:=P^.Next;
+  End;
+  C:=N^.First;
+  While C<>NIL do Begin
+   Walk(C);
+   C:=C^.Next;
+  End;
+ End;
+
+Begin
+ DlgBegin;
+ DlgSet('FIND',GFindText);
+ DlgSet('CASE',BoolStr(GFindCase));
+ GAddField(DlgForm,fkText,'Rechercher','FIND','');
+ GAddField(DlgForm,fkText,'Remplacer par','REPL','');
+ GAddField(DlgForm,fkCheck,'Respecter la casse','CASE','0');
+ GAddField(DlgForm,fkNote,'','','Le remplacement s''applique aux valeurs de toutes les proprie~te~s du plan '+
+           '(noms, URL, en-te^tes, variables...). Il peut e^tre annule~ avec Ctrl+Z.');
+ DlgButtons('Remplacer tout');
+ If GDlgForm('Remplacer',480)<>cmOk Then Exit;
+ Old:=DlgVal('FIND');
+ New:=DlgVal('REPL');
+ CaseS:=DlgBool('CASE');
+ GFindText:=Old;
+ GFindCase:=CaseS;
+ If Old=''Then Exit;
+ GUndoPush;
+ Cnt:=0;
+ Walk(GRoot);
+ If Cnt>0 Then GMarkModified;
+ GSelect(GSel);
+ GRedrawAll;
+ GInfo(IStr(Cnt)+Fr(' remplacement(s) effectue~(s).'));
+End;
+
+Procedure GClearFind;
+Begin
+ GFindText:='';
+ GMarkAll;
+ GDrawTree;
+End;
+
+{ --- Boites de dialogue de l'application ----------------------------- }
+
+Procedure GPrefsDlg;
+Begin
+ DlgBegin;
+ DlgSet('TOOLBAR',BoolStr(OptToolbar));
+ DlgSet('OPENHTML',BoolStr(OptOpenHtml));
+ DlgSet('KEEPBODY',BoolStr(OptKeepBody));
+ DlgSet('CONFIRM',BoolStr(OptConfirm));
+ DlgSet('MAXCAP',IStr(OptMaxCap));
+ DlgSet('SUMMARY',IStr(SummaryInterval));
+ GAddField(DlgForm,fkCheck,'Afficher la barre d''outils','TOOLBAR','1');
+ GAddField(DlgForm,fkCheck,'Ouvrir le tableau de bord HTML apre`s chaque test','OPENHTML','0');
+ GAddField(DlgForm,fkCheck,'Conserver le corps des re~ponses (arbre de re~sultats)','KEEPBODY','1');
+ GAddField(DlgForm,fkCheck,'Confirmer les suppressions','CONFIRM','1');
+ GAddField(DlgForm,fkNum,'E~chantillons conserve~s (arbre)','MAXCAP','');
+ GAddField(DlgForm,fkNum,'Re~sume~ pe~riodique dans le journal (s)','SUMMARY','');
+ GAddField(DlgForm,fkNote,'','','Les pre~fe~rences sont enregistre~es dans '+GIniPath+'.');
+ DlgButtons('OK');
+ If GDlgForm('Pre~fe~rences',600)<>cmOk Then Exit;
+ OptToolbar:=DlgBool('TOOLBAR');
+ OptOpenHtml:=DlgBool('OPENHTML');
+ OptKeepBody:=DlgBool('KEEPBODY');
+ OptConfirm:=DlgBool('CONFIRM');
+ OptMaxCap:=StrToLong(DlgVal('MAXCAP'),MaxCap);
+ If(OptMaxCap<1)or(OptMaxCap>MaxCap)Then OptMaxCap:=MaxCap;
+ SummaryInterval:=StrToLong(DlgVal('SUMMARY'),SummaryInterval);
+ GSavePrefs;
+ GRedrawAll;
+End;
+
+Procedure GOverridesDlg;
+Begin
+ DlgBegin;
+ DlgSet('THREADS',IStr(GSaveOvThreads));
+ DlgSet('LOOPS',IStr(GSaveOvLoops));
+ If GSaveOvRampUp>=0 Then DlgSet('RAMPUP',IStr(GSaveOvRampUp));
+ DlgSet('DURATION',IStr(GSaveOvDuration));
+ DlgSet('NOTIMERS',BoolStr(GUserNoTimers));
+ GAddField(DlgForm,fkNum,'Unite~s par groupe (0 = plan)','THREADS','');
+ GAddField(DlgForm,fkText,'Ite~rations (0 = plan, -1 = infini)','LOOPS','');
+ GAddField(DlgForm,fkText,'Monte~e en charge (s, vide = plan)','RAMPUP','');
+ GAddField(DlgForm,fkNum,'Dure~e (s, 0 = plan)','DURATION','');
+ GAddField(DlgForm,fkCheck,'Ignorer les minuteries et les pauses','NOTIMERS','0');
+ GAddField(DlgForm,fkNote,'','','Ces valeurs remplacent celles des groupes d''unite~s pour toutes les '+
+           'exe~cutions de cette session, sans modifier le plan.');
+ DlgButtons('OK');
+ If GDlgForm('Parame`tres d''exe~cution',600)<>cmOk Then Exit;
+ GSaveOvThreads:=StrToLong(DlgVal('THREADS'),0);
+ GSaveOvLoops:=StrToLong(DlgVal('LOOPS'),0);
+ If Trim(DlgVal('RAMPUP'))=''Then GSaveOvRampUp:=-1
+                             Else GSaveOvRampUp:=StrToLong(DlgVal('RAMPUP'),-1);
+ GSaveOvDuration:=StrToLong(DlgVal('DURATION'),0);
+ GUserNoTimers:=DlgBool('NOTIMERS');
+End;
+
+Procedure GFunctionsDlg;
+Var
+ S,V:String;
+ I,J:Integer;
+ R:Word;
+Begin
+ DlgBegin;
+ S:='';
+ For I:=1 to MaxFuncs do If I<>11 Then Begin
+  If S<>''Then S:=S+'|';
+  S:=S+FuncText[I];
+ End;
+ DlgSet('FUNC',FuncText[1]);
+ GAddField(DlgForm,fkCombo,'Fonction','FUNC',S);
+ GAddField(DlgForm,fkNote,'','',
+  'Les fonctions et variables ${...} sont remplace~es a` l''exe~cution dans les URL, les corps, '+
+  'les en-te^tes, les conditions et les noms. Inse~rer place la fonction dans le dernier champ '+
+  'actif du panneau ; Copier la place dans le presse-papiers.');
+ S:='';
+ For I:=1 to MaxFuncs do If I<>11 Then S:=S+FuncText[I]+' : '+FuncDesc[I]+'|';
+ GAddField(DlgForm,fkNote,'','',Copy(S,1,255));
+ GAddField(DlgForm,fkButton,'Inse~rer','',IStr(cmOk));
+ GAddField(DlgForm,fkButton,'Copier','',IStr(cmCopy));
+ GAddField(DlgForm,fkButton,'Fermer','',IStr(cmCancel));
+ R:=GDlgForm('Assistant de fonctions',600);
+ V:=DlgVal('FUNC');
+ I:=1;
+ For J:=1 to MaxFuncs do If FuncText[J]=V Then I:=J;
+ If R=cmCopy Then Begin
+  ClipSetStr(FuncText[I]);
+  GSetStatus(Fr('Copie~ dans le presse-papiers : ')+FuncText[I]);
+  GStatus:='';
+ End
+  Else
+ If R=cmOk Then Begin
+  If(PanelForm^.Focus>0)and GFieldInsert(FuncText[I])Then
+  Else Begin
+   ClipSetStr(FuncText[I]);
+   GInfo('Aucun champ actif : la fonction '+FuncText[I]+' a e~te~ copie~e dans le presse-papiers.');
+  End;
+ End;
+End;
+
+Procedure GWizard;
+Var
+ R,G,H:PGNode;
+ U,Host,Path:String;
+ Tls:Boolean;
+ Port:Word;
+Begin
+ DlgBegin;
+ DlgSet('URL','http://localhost/');
+ DlgSet('METHOD','GET');
+ DlgSet('THREADS','10');
+ DlgSet('RAMPUP','10');
+ DlgSet('LOOPS','10');
+ DlgSet('DURATION','0');
+ DlgSet('THINK','500');
+ DlgSet('CODE','true');
+ DlgSet('LST','true');
+ GAddField(DlgForm,fkText,'URL a` tester','URL','');
+ GAddField(DlgForm,fkCombo,'Me~thode','METHOD','GET|POST|PUT|DELETE|HEAD');
+ GAddField(DlgForm,fkText,'Corps (POST/PUT)','BODY','');
+ GAddField(DlgForm,fkNum,'Utilisateurs simultane~s','THREADS','');
+ GAddField(DlgForm,fkNum,'Monte~e en charge (s)','RAMPUP','');
+ GAddField(DlgForm,fkText,'Ite~rations par utilisateur','LOOPS','');
+ GAddField(DlgForm,fkNum,'Dure~e maximale (s, 0 = aucune)','DURATION','');
+ GAddField(DlgForm,fkNum,'Pause entre les reque^tes (ms)','THINK','');
+ GAddField(DlgForm,fkCheck,'Ve~rifier le code de re~ponse 2xx','CODE','1');
+ GAddField(DlgForm,fkCheck,'Ajouter les re~cepteurs (rapports, arbre, graphique)','LST','1');
+ DlgButtons('Cre~er le plan');
+ If GDlgForm('Assistant de test d''URL',620)<>cmOk Then Exit;
+ U:=Trim(DlgVal('URL'));
+ If Pos('://',U)=0 Then U:='http://'+U;
+ If Not ParseUrl(U,Tls,Host,Port,Path)Then Begin
+  GError('URL invalide : '+U);
+  Exit;
+ End;
+ If Not GConfirmSave Then Exit;
+ R:=GNewPlan('Test de '+Host);
+ G:=GT(R,1,'');
+ GSet(G,'NAME','Utilisateurs');
+ GSet(G,'THREADS',DlgVal('THREADS'));
+ GSet(G,'RAMPUP',DlgVal('RAMPUP'));
+ GSet(G,'LOOPS',DlgVal('LOOPS'));
+ If StrToLong(DlgVal('DURATION'),0)>0 Then GSet(G,'DURATION',DlgVal('DURATION'));
+ H:=GT(G,2,'');
+ GSet(H,'NAME',DlgVal('METHOD')+' '+Path);
+ GSet(H,'METHOD',DlgVal('METHOD'));
+ GSet(H,'URL',U);
+ If DlgVal('BODY')<>''Then GSet(H,'BODY',DlgVal('BODY'));
+ If DlgBool('CODE')Then GT(H,26,'VALUE=2xx');
+ If StrToLong(DlgVal('THINK'),0)>0 Then GT(G,19,'TIMERDELAY='+IStr(StrToLong(DlgVal('THINK'),0)));
+ If DlgBool('LST')Then GStdListeners(R);
+ GSetRoot(R);
+ GFileName:='';
+ GModified:=True;
+ GSelect(H);
+ GRedrawAll;
+End;
+
+Procedure GAbout;
+Begin
+ GMsgBox('A` propos de PMETER',
+  'PMETER '+PMeterVersion+' - Tests de charge et de performance|'+
+  'Clone de JMeter e~crit en Pascal (interface : unite~ Graph)||'+
+  'Gladir.com - www.gladir.com/dev-cools||'+
+  'Re~sultats : '+IStr(Total.Count)+Fr(' e~chantillon(s)'),mbOk);
+End;
+
+Procedure GWriteKeys;
+Begin
+ WriteLn('RACCOURCIS CLAVIER DE L''INTERFACE GRAPHIQUE');
+ WriteLn;
+ WriteLn('Fichier          Ctrl+N nouveau, Ctrl+O ouvrir, Ctrl+S enregistrer, Ctrl+Q quitter');
+ WriteLn('Edition          Ctrl+Z annuler, Ctrl+Y retablir');
+ WriteLn('                 Ctrl+X couper, Ctrl+C copier, Ctrl+V coller, Ctrl+D dupliquer');
+ WriteLn('                 Suppr supprimer, F2 renommer, Ctrl+T activer/desactiver');
+ WriteLn('                 Inser ajouter un element, Ctrl+Haut/Bas deplacer l''element');
+ WriteLn('Recherche        Ctrl+F rechercher, F3 suivant, Ctrl+H remplacer (dans l''arbre)');
+ WriteLn('Execution        Ctrl+R demarrer, F6 sans pauses, F7 valider, Echap arreter');
+ WriteLn('                 (deux fois : arret immediat), Ctrl+E effacer les resultats');
+ WriteLn('Resultats        Ctrl+G graphiques plein ecran, Ctrl+L journal, Ctrl+P plan (texte)');
+ WriteLn('Menus            F10 ou F12 barre de menus, Maj+F10 ou F11 menu contextuel');
+ WriteLn('                 Alt+F/E/R/X/S/O/T/A (DOS) ouvre directement un menu');
+ WriteLn('Arbre            Haut/Bas/Pg.Prec/Pg.Suiv/Debut/Fin : selection');
+ WriteLn('                 Gauche/Droite ou -/+ : replier/deplier, * : tout deplier');
+ WriteLn('                 Entree ou Tab : passer au panneau des proprietes');
+ WriteLn('                 Glisser-deposer a la souris pour deplacer un element');
+ WriteLn('                 Clic droit : menu contextuel (ajouter, couper, copier, coller...)');
+ WriteLn('Proprietes       Tab/Maj+Tab champ suivant/precedent, Echap retour a l''arbre');
+ WriteLn('                 F4 ou Espace : ouvrir une liste ou choisir un fichier');
+ WriteLn('                 Ctrl+A tout selectionner, Maj+fleches selectionner');
+ WriteLn('                 Clic droit : couper, copier, coller, inserer une fonction ${...}');
+ WriteLn('Recepteurs       Haut/Bas : ligne, Gauche/Droite : onglet (arbre de resultats)');
+ WriteLn('Autres           F1 aide, F5 redessiner l''ecran');
+End;
+
+Procedure GHelp(Kind:Integer);
+Begin
+ GCapBegin;
+ Case Kind of
+  1:GWriteKeys;
+  2:ShowHelp;
+  Else Begin
+   WriteLn('PMETER - INTERFACE GRAPHIQUE');
+   WriteLn;
+   WriteLn('La fenetre principale presente a gauche l''arbre du plan de test et a droite');
+   WriteLn('les proprietes de l''element selectionne. Comme dans JMeter, le plan contient');
+   WriteLn('des groupes d''unites (utilisateurs virtuels) qui executent des echantillonneurs');
+   WriteLn('(requetes HTTP, TCP, DNS, fichiers, programmes, pauses) organises par des');
+   WriteLn('controleurs logiques (transaction, boucle, Si, Tant que, une seule fois).');
+   WriteLn;
+   WriteLn('Ajout d''elements : menu Edition > Ajouter, touche Inser, bouton + de la barre');
+   WriteLn('d''outils ou clic droit sur l''arbre. Seuls les elements autorises a l''endroit');
+   WriteLn('selectionne sont actifs (par exemple, une assertion dans une requete).');
+   WriteLn('Inserer comme parent place l''element selectionne dans un nouveau controleur.');
+   WriteLn;
+   WriteLn('Copier/coller : les elements copies (avec leurs enfants) peuvent etre colles');
+   WriteLn('dans un autre groupe ou un autre plan ouvert ensuite. Leur description texte');
+   WriteLn('est aussi placee dans le presse-papiers du systeme. Dans les champs de saisie,');
+   WriteLn('Ctrl+X, Ctrl+C et Ctrl+V agissent sur le texte.');
+   WriteLn;
+   WriteLn('Execution : Ctrl+R demarre le test. Les recepteurs (rapport de synthese,');
+   WriteLn('rapport agrege, arbre de resultats, graphique) se mettent a jour pendant le test.');
+   WriteLn('Echap arrete le test ; une seconde pression l''interrompt immediatement.');
+   WriteLn('Le journal d''execution (Ctrl+L) contient les messages du moteur.');
+   WriteLn;
+   WriteLn('Fichiers : les plans sont enregistres au format texte PMT. Les plans JMeter');
+   WriteLn('(.jmx) peuvent etre ouverts, fusionnes ou exportes.');
+   WriteLn;
+   GWriteKeys;
+   WriteLn;
+   ShowHelp;
+  End;
+ End;
+ GCapEnd;
+ Case Kind of
+  1:GCapShow('Raccourcis clavier');
+  2:GCapShow('Options de la ligne de commande');
+  Else GCapShow('Aide de PMETER');
+ End;
+End;
+
+{ --- Execution du test ------------------------------------------------- }
+
+Function GGroupOf(N:PGNode):PGNode;
+Begin
+ While(N<>NIL)and(N^.Kind<>nkGroup)do N:=N^.Parent;
+ GGroupOf:=N;
+End;
+
+Function GTreeHas(K:Byte;Const Typ:String):Boolean;
+Var
+ C:PGNode;
+Begin
+ GTreeHas:=False;
+ C:=GRoot^.First;
+ While C<>NIL do Begin
+  If(C^.Kind=K)and Not C^.Off and((Typ='')or(UpStr(GGet(C,'TYPE'))=Typ))Then GTreeHas:=True;
+  C:=C^.Next;
+ End;
+End;
+
+ { Mode : 0 normal, 1 sans pauses, 2 validation, 3 groupe selectionne }
+Procedure GRun(Mode:Integer);
+Var
+ Root,G,C,Sg:PGNode;
+ Ok:Boolean;
+ H:String;
+ I:Integer;
+Begin
+ If GRunning Then Exit;
+ GFormBlur(PanelForm);
+ If GFocus=1 Then GFocus:=0;
+ Root:=GRoot;
+ If Mode=3 Then Begin
+  Sg:=GGroupOf(GSel);
+  If Sg=NIL Then Exit;
+  I:=0;
+  C:=GRoot^.First;
+  While(C<>NIL)and(C<>Sg)do Begin
+   Inc(I);
+   C:=C^.Next;
+  End;
+  Root:=GClone(GRoot);
+  G:=Root^.First;
+  While G<>NIL do Begin
+   If(G^.Kind=nkGroup)Then Begin
+    If I<>0 Then G^.Off:=True
+            Else G^.Off:=False;
+   End;
+   Dec(I);
+   G:=G^.Next;
+  End;
+ End;
+ Ok:=GCompile(Root,False);
+ If Root<>GRoot Then GFree(Root);
+ If Not Ok Then Begin
+  GRedrawAll;
+  Exit;
+ End;
+ OvThreads:=GSaveOvThreads;
+ OvLoops:=GSaveOvLoops;
+ OvRampUp:=GSaveOvRampUp;
+ OvDuration:=GSaveOvDuration;
+ IgnoreTimers:=GUserNoTimers or(Mode in[1,2]);
+ If Mode=2 Then Begin
+  OvThreads:=1;
+  OvLoops:=1;
+  OvRampUp:=0;
+  OvDuration:=0;
+ End;
+ GuiCapture:=HasListener(lkTree)or(Mode=2);
+ ForceBody:=GuiCapture and OptKeepBody;
+ CapClear;
+ GRunning:=True;
+ GLastRefresh:=0;
+ GSetStatus(Fr('Test en cours... (E~chap : arre^ter)'));
+ GRedrawAll;
+ WriteLn;
+ Ok:=RunTest;
+ GRunning:=False;
+ OvThreads:=0;
+ OvLoops:=0;
+ OvRampUp:=-1;
+ OvDuration:=0;
+ IgnoreTimers:=False;
+ Flush(Output);
+ If Not Ok Then Begin
+  GStatus:='';
+  GRedrawAll;
+  GViewFile('Journal d''exe~cution',GLogPath);
+  Exit;
+ End;
+  { Tableau de bord HTML }
+ H:=ListenerFile(lkHtml);
+ If H<>''Then Begin
+  If HtmlReport(H)Then Begin
+   WriteLn('Rapport HTML : ',H);
+   If OptOpenHtml Then OpenInBrowser(H);
+  End;
+ End;
+ If HtmlName<>''Then If HtmlReport(HtmlName)Then;
+ GStatus:=Fr('Test termine~ : ')+IStr(Total.Count)+Fr(' e~chantillon(s), ')+RStr(StatErrPct(Total),2)+
+          Fr('% d''erreurs, dure~e ')+FmtDuration(TestEndMs);
+ If Mode=2 Then GStatus:=Fr('Validation termine~e : ')+IStr(Total.Count)+Fr(' e~chantillon(s), ')+
+                         IStr(Total.Errors)+' erreur(s)';
+ GRedrawAll;
+ GStatus:='';
+ If GQuit Then Exit;
+ If(Mode=2)and Not GTreeHas(nkListener,'TREE')Then Begin
+  GInfo('Validation termine~e : '+IStr(Total.Count)+' e~chantillon(s), '+IStr(Total.Errors)+
+        ' erreur(s).|Ajoutez un arbre de re~sultats pour examiner le de~tail des re~ponses.');
+ End;
+End;
+
+ { Evenement recu pendant l'execution du test }
+Procedure GRunEvent(Var E:TGEvent);Forward;
+
+Procedure GuiPump;
+Var
+ E:TGEvent;
+ T:Real;
+Begin
+ If GPumpBusy or Not GRunning Then Exit;
+ GPumpBusy:=True;
+ While GuPoll(E)do GRunEvent(E);
+ T:=NowMs;
+ If(T-GLastRefresh>=500)or(T<GLastRefresh)Then Begin
+  GLastRefresh:=T;
+  GuBegin;
+  GDrawRunBox;
+  GDrawStatus;
+  If(GSel<>NIL)and(GSel^.Kind=nkListener)Then GDrawView;
+  GuEnd;
+ End;
+ GPumpBusy:=False;
+End;
+
+{ --- Etat des commandes ------------------------------------------------ }
+
+Function GFieldActive:Boolean;
+Begin
+ GFieldActive:=(GFocus=1)and(EdForm=PanelForm)and(PanelForm^.Focus>0)and
+               (PanelForm^.F[PanelForm^.Focus].Kind in[fkText,fkNum,fkFile,fkMemo]);
+End;
+
+Function GCmdEnabled(Cmd:Word):Boolean;
+Var
+ R:Boolean;
+Begin
+ If GRunning Then Begin
+  GCmdEnabled:=Cmd in[cmStop,cmShutdown];
+  Exit;
+ End;
+ R:=True;
+ Case Cmd of
+  cmReload:R:=GFileName<>'';
+  cmUndo:R:=GUndoN>0;
+  cmRedo:R:=GRedoN>0;
+  cmCut,cmDelete:R:=GFieldActive or((GSel<>NIL)and(GSel<>GRoot));
+  cmCopy:R:=GFieldActive or(GSel<>NIL);
+  cmPaste:R:=GFieldActive or(GPasteParent<>NIL);
+  cmDup:R:=(GSel<>NIL)and(GSel<>GRoot)and GCanContain(GSel^.Parent,GSel^.Kind,NIL);
+  cmToggle:R:=(GSel<>NIL)and(GSel<>GRoot);
+  cmRename:R:=GHasName(GSel);
+  cmMoveUp:R:=(GSel<>NIL)and(GSel<>GRoot)and(GPrev(GSel)<>NIL);
+  cmMoveDown:R:=(GSel<>NIL)and(GSel<>GRoot)and(GSel^.Next<>NIL);
+  cmFindNext,cmClearFind:R:=GFindText<>'';
+  cmStartGroup:R:=GGroupOf(GSel)<>NIL;
+  cmStop,cmShutdown:R:=False;
+  cmCharts,cmHtml,cmExportCsv,cmTextReport,cmLstCsv,cmLstCopy,cmLstGenHtml:R:=HaveResults;
+  cmClear,cmLstClear:R:=HaveResults or(CapN>0);
+  cmLstOpenFile:R:=(GSel<>NIL)and GFileExists(GGet(GSel,'FILE'));
+  cmAdd+1..cmAdd+MaxTpl:R:=GAddParent(TplKind[Cmd-cmAdd])<>NIL;
+  cmWrap+1..cmWrap+MaxTpl:R:=(GSel<>NIL)and GIsStep(GSel^.Kind)and(GSel^.Parent<>NIL)and
+                              GCanContain(GSel^.Parent,TplKind[Cmd-cmWrap],NIL);
+  cmRecent..cmRecent+MaxRecent-1:R:=Cmd-cmRecent<GRecentN;
+ End;
+ GCmdEnabled:=R;
+End;
+
+Function GCmdChecked(Cmd:Word):Boolean;
+Begin
+ Case Cmd of
+  cmOptToolbar:GCmdChecked:=OptToolbar;
+  cmOptOpenHtml:GCmdChecked:=OptOpenHtml;
+  cmOptKeepBody:GCmdChecked:=OptKeepBody;
+  cmOptConfirm:GCmdChecked:=OptConfirm;
+  Else GCmdChecked:=(GListCur>0)and(Cmd=cmItem+GListCur);
+ End;
+End;
+
+{ --- Menus contextuels -------------------------------------------------- }
+
+Procedure GTreeMenu(X,Y:Integer);
+Var
+ M:Integer;
+ R:LongInt;
+Begin
+ If GSel=NIL Then Exit;
+ M:=MDyn;
+ MSub(M,'Ajouter',mnAdd);
+ If GIsStep(GSel^.Kind)Then MSub(M,'Inse~rer comme parent',mnWrap);
+ MSep(M);
+ MAdd(M,'Couper','Ctrl+X',cmCut);
+ MAdd(M,'Copier','Ctrl+C',cmCopy);
+ MAdd(M,'Coller','Ctrl+V',cmPaste);
+ MAdd(M,'Dupliquer','Ctrl+D',cmDup);
+ MAdd(M,'Supprimer','Suppr',cmDelete);
+ MSep(M);
+ If GHasName(GSel)Then MAdd(M,'Renommer','F2',cmRename);
+ If GSel<>GRoot Then Begin
+  If GSel^.Off Then MAdd(M,'Activer','Ctrl+T',cmToggle)
+               Else MAdd(M,'De~sactiver','Ctrl+T',cmToggle);
+  MAdd(M,'Monter','Ctrl+Haut',cmMoveUp);
+  MAdd(M,'Descendre','Ctrl+Bas',cmMoveDown);
+ End;
+ MSep(M);
+ MAdd(M,'Tout de~plier','*',cmExpandAll);
+ MAdd(M,'Tout replier','',cmCollapseAll);
+ If GGroupOf(GSel)<>NIL Then Begin
+  MSep(M);
+  MAdd(M,'De~marrer ce groupe','',cmStartGroup);
+  MAdd(M,'Valider (1 unite~, 1 ite~ration)','F7',cmValidate);
+ End;
+ If GSel^.Kind=nkListener Then Begin
+  MSep(M);
+  MAdd(M,'Graphiques (plein e~cran)','Ctrl+G',cmCharts);
+  MAdd(M,'Effacer les re~sultats','Ctrl+E',cmClear);
+ End;
+ If GSel=GRoot Then Begin
+  MSep(M);
+  MAdd(M,'Ve~rifier le plan','',cmCheckPlan);
+  MAdd(M,'Afficher le plan (texte)','Ctrl+P',cmPlanText);
+ End;
+ R:=GPopup(M,X,Y,0);
+ If R>0 Then GExec(R);
+End;
+
+Procedure GAddMenuAt(X,Y:Integer);
+Var
+ R:LongInt;
+Begin
+ R:=GPopup(mnAdd,X,Y,0);
+ If R>0 Then GExec(R);
+End;
+
+{ --- Vues des recepteurs : clavier, souris, presse-papiers ------------ }
+
+Procedure GTableCopy;
+Var
+ L:PItem;
+ I,C,NC:Integer;
+ Agg:Boolean;
+ S:String;
+ V:TRowVals;
+Begin
+ Agg:=(GSel<>NIL)and(GLstType(GSel)=lkAggregate);
+ NC:=TblCols(Agg);
+ L:=NIL;
+ S:='';
+ For C:=1 to NC do Begin
+  If C>1 Then S:=S+#9;
+  S:=S+TblHead(Agg,C);
+ End;
+ AddItem(L,0,S,'','','',0);
+ For I:=1 to LabelCount+1 do Begin
+  If I<=LabelCount Then TblRow(Agg,Labels[I],I,V)
+                   Else TblRow(Agg,Total,0,V);
+  S:='';
+  For C:=1 to NC do Begin
+   If C>1 Then S:=S+#9;
+   S:=S+V[C-1];
+  End;
+  AddItem(L,0,S,'','','',0);
+ End;
+ ClipSetLines(L);
+ FreeItems(L);
+ GSetStatus(Fr('Tableau copie~ dans le presse-papiers.'));
+ GStatus:='';
+End;
+
+Procedure GResCopy;
+Var
+ L:PItem;
+ I:Integer;
+Begin
+ L:=NIL;
+ For I:=1 to ResLnN do AddItem(L,0,PS(ResLn[I]),'','','',0);
+ ClipSetLines(L);
+ FreeItems(L);
+End;
+
+Function GViewKey(K:Word):Boolean;
+Var
+ T:Byte;
+ Rows:Integer;
+Begin
+ GViewKey:=True;
+ T:=GLstType(GSel);
+ Case T of
+  lkSummary,lkAggregate:Begin
+   Case K of
+    kbUp:Dec(GTblSel);
+    kbDown:Inc(GTblSel);
+    kbHome:GTblSel:=1;
+    kbEnd:GTblSel:=LabelCount+1;
+    kbPgUp:Dec(GTblSel,10);
+    kbPgDn:Inc(GTblSel,10);
+    3:GTableCopy;
+    Else GViewKey:=False;
+   End;
+   If GTblSel<1 Then GTblSel:=1;
+   If GTblSel>LabelCount+1 Then GTblSel:=LabelCount+1;
+   Rows:=(GMainY2-4-GViewY1-GuRowH-4)div GuRowH;
+   If GTblSel<GTblTop Then GTblTop:=GTblSel;
+   If GTblSel>GTblTop+Rows-1 Then GTblTop:=GTblSel-Rows+1;
+  End;
+  lkTree:Begin
+   Case K of
+    kbUp:Dec(GResSel);
+    kbDown:Inc(GResSel);
+    kbHome:GResSel:=1;
+    kbEnd:GResSel:=CapN;
+    kbLeft:If GResTab>1 Then Dec(GResTab);
+    kbRight:If GResTab<3 Then Inc(GResTab);
+    kbPgUp:Dec(GResTxtTop,10);
+    kbPgDn:Inc(GResTxtTop,10);
+    3:GResCopy;
+    Else GViewKey:=False;
+   End;
+   If(K=kbLeft)or(K=kbRight)Then ResFor:=NIL;
+   If GResSel>CapN Then GResSel:=CapN;
+   If(GResSel<1)and(CapN>0)Then GResSel:=1;
+   Rows:=(GMainY2-4-GViewY1-2)div GuRowH;
+   If(GResSel>0)and(GResSel<GResTop)Then GResTop:=GResSel;
+   If GResSel>GResTop+Rows-1 Then GResTop:=GResSel-Rows+1;
+  End;
+  lkGraph:Begin
+   Case K of
+    kbLeft,kbUp:Dec(GChartKind);
+    kbRight,kbDown:Inc(GChartKind);
+    kbEnter:GChartScreen(GChartKind);
+    Else GViewKey:=False;
+   End;
+   If GChartKind<1 Then GChartKind:=gkLast;
+   If GChartKind>gkLast Then GChartKind:=1;
+  End;
+  Else GViewKey:=False;
+ End;
+ If GViewKey Then GDrawView;
+End;
+
+Procedure GViewMouse(Var E:TGEvent);
+Var
+ T:Byte;
+ Rows,I,LX2,TX1,TY1,X,W,M:Integer;
+ R:LongInt;
+Begin
+ T:=GLstType(GSel);
+ GFocus:=2;
+ Case T of
+  lkSummary,lkAggregate:Begin
+   Rows:=(GMainY2-4-GViewY1-GuRowH-4)div GuRowH;
+   If E.X>=GuW-18 Then Begin
+    Case GuScrollHit(GuW-18,GViewY1,GuW-6,GMainY2-4,E.Y,GTblTop-1,Rows,LabelCount+1)of
+     1:Dec(GTblTop);
+     2:Dec(GTblTop,Rows);
+     4:Inc(GTblTop,Rows);
+     5:Inc(GTblTop);
+     3:GTblTop:=GuScrollPos(GViewY1,GMainY2-4,12,E.Y,Rows,LabelCount+1)+1;
+    End;
+   End
+    Else
+   If E.Y>GViewY1+GuRowH+2 Then Begin
+    I:=GTblTop+(E.Y-GViewY1-GuRowH-3)div GuRowH;
+    If(I>=1)and(I<=LabelCount+1)Then GTblSel:=I;
+   End;
+   If(E.Btn=2)and Not GRunning Then Begin
+    GDrawView;
+    M:=MDyn;
+    MAdd(M,'Copier le tableau','Ctrl+C',cmLstCopy);
+    MAdd(M,'Enregistrer (CSV)...','',cmLstCsv);
+    MAdd(M,'Effacer les re~sultats','',cmLstClear);
+    R:=GPopup(M,E.X,E.Y,0);
+    If R>0 Then GExec(R);
+    Exit;
+   End;
+  End;
+  lkTree:Begin
+   GResGeom(LX2,TX1,TY1);
+   If E.X<=LX2 Then Begin
+    Rows:=(GMainY2-4-GViewY1-2)div GuRowH;
+    If E.X>=LX2-12 Then Begin
+     Case GuScrollHit(LX2-12,GViewY1,LX2,GMainY2-4,E.Y,GResTop-1,Rows,MaxL(CapN,1))of
+      1:Dec(GResTop);
+      2:Dec(GResTop,Rows);
+      4:Inc(GResTop,Rows);
+      5:Inc(GResTop);
+      3:GResTop:=GuScrollPos(GViewY1,GMainY2-4,12,E.Y,Rows,MaxL(CapN,1))+1;
+     End;
+    End
+     Else
+    Begin
+     I:=GResTop+(E.Y-GViewY1-2)div GuRowH;
+     If(I>=1)and(I<=CapN)Then GResSel:=I;
+    End;
+   End
+    Else
+   If E.Y<TY1 Then Begin
+    X:=TX1;
+    For I:=1 to 3 do Begin
+     Case I of
+      1:W:=Length(Fr('Re~sultat'))*8+16;
+      2:W:=Length(Fr('Reque^te'))*8+16;
+      Else W:=Length(Fr('Re~ponse'))*8+16;
+     End;
+     If(E.X>=X)and(E.X<=X+W)Then Begin
+      GResTab:=I;
+      ResFor:=NIL;
+     End;
+     Inc(X,W+2);
+    End;
+   End
+    Else
+   If E.X>=GuW-18 Then Begin
+    Rows:=(GMainY2-4-TY1-4)div 11;
+    Case GuScrollHit(GuW-18,TY1,GuW-6,GMainY2-4,E.Y,GResTxtTop-1,Rows,MaxL(ResLnN,1))of
+     1:Dec(GResTxtTop);
+     2:Dec(GResTxtTop,Rows);
+     4:Inc(GResTxtTop,Rows);
+     5:Inc(GResTxtTop);
+     3:GResTxtTop:=GuScrollPos(TY1,GMainY2-4,12,E.Y,Rows,MaxL(ResLnN,1))+1;
+    End;
+   End;
+   If(E.Btn=2)and Not GRunning Then Begin
+    GDrawView;
+    M:=MDyn;
+    MAdd(M,'Copier le de~tail','Ctrl+C',cmCopy);
+    MAdd(M,'Effacer','',cmLstClear);
+    R:=GPopup(M,E.X,E.Y,0);
+    If R=cmCopy Then GResCopy Else
+    If R>0 Then GExec(R);
+    Exit;
+   End;
+  End;
+  lkGraph:If Not GRunning Then GChartScreen(GChartKind);
+ End;
+ GDrawView;
+End;
+
+{ --- Arbre : clavier et souris ----------------------------------------- }
+
+Procedure GTreeKey(K:Word;Sh:Byte);
+Var
+ I,R:Integer;
+ N:PGNode;
+Begin
+ GBuildVis;
+ I:=GVisIndex(GSel);
+ R:=GTreeRows;
+ N:=GSel;
+ Case K of
+  kbUp:If I>1 Then N:=GVis[I-1];
+  kbDown:If I<GVisN Then N:=GVis[I+1];
+  kbPgUp:N:=GVis[MaxL(1,I-R+1)];
+  kbPgDn:N:=GVis[MinL(GVisN,I+R-1)];
+  kbHome:N:=GVis[1];
+  kbEnd:N:=GVis[GVisN];
+  kbLeft,Ord('-'):If(GSel^.First<>NIL)and GSel^.Open Then Begin
+   GSel^.Open:=False;
+   GDrawTree;
+   Exit;
+  End
+   Else
+  If(K=kbLeft)and(GSel^.Parent<>NIL)Then N:=GSel^.Parent;
+  kbRight,Ord('+'):If(GSel^.First<>NIL)and Not GSel^.Open Then Begin
+   GSel^.Open:=True;
+   GDrawTree;
+   Exit;
+  End
+   Else
+  If(K=kbRight)and(GSel^.First<>NIL)Then N:=GSel^.First;
+  32:If GSel^.First<>NIL Then Begin
+   GSel^.Open:=Not GSel^.Open;
+   GDrawTree;
+   Exit;
+  End;
+  Ord('*'):Begin
+   GExpandAll(True);
+   Exit;
+  End;
+ End;
+ If N<>GSel Then GSelect(N);
+End;
+
+Procedure GTreeMouse(Var E:TGEvent);
+Var
+ R,I,X:Integer;
+ N:PGNode;
+ Ev:TGEvent;
+ Inside:Boolean;
+Begin
+ GBuildVis;
+ R:=GTreeRows;
+ If GFocus<>0 Then Begin
+  GFormBlur(PanelForm);
+  GFocus:=0;
+ End;
+ If E.X>=GSplit-13 Then Begin
+  Case GuScrollHit(GSplit-13,GMainY1,GSplit-1,GMainY2,E.Y,GTreeTop-1,R,MaxL(GVisN,1))of
+   1:Dec(GTreeTop);
+   2:Dec(GTreeTop,R);
+   4:Inc(GTreeTop,R);
+   5:Inc(GTreeTop);
+   3:GTreeTop:=GuScrollPos(GMainY1,GMainY2,12,E.Y,R,MaxL(GVisN,1))+1;
+  End;
+  If GTreeTop>GVisN-R+1 Then GTreeTop:=GVisN-R+1;
+  If GTreeTop<1 Then GTreeTop:=1;
+  GDrawTree;
+  Exit;
+ End;
+ I:=GTreeTop+(E.Y-GMainY1-2)div GTRowH;
+ If(I<1)or(I>GVisN)Then Begin
+  GDrawTree;
+  Exit;
+ End;
+ N:=GVis[I];
+ X:=4+GVisD[I]*16;
+  { Case de depliage }
+ If(N^.First<>NIL)and(E.X>=X-2)and(E.X<=X+10)and(E.Btn=1)Then Begin
+  N^.Open:=Not N^.Open;
+  GDrawTree;
+  Exit;
+ End;
+ If N<>GSel Then GSelect(N)
+            Else GDrawTree;
+ If E.Btn=2 Then Begin
+  If Not GRunning Then GTreeMenu(E.X,E.Y);
+  Exit;
+ End;
+ If E.Dbl Then Begin
+  If N^.First<>NIL Then Begin
+   N^.Open:=Not N^.Open;
+   GDrawTree;
+  End
+   Else
+  If Not GRunning and GHasName(N)Then GRename;
+  Exit;
+ End;
+ If GRunning Then Exit;
+  { Glisser-deposer }
+ GDragNode:=N;
+ GDragging:=False;
+ Repeat
+  GuWait(Ev);
+  If Ev.What=evMove Then Begin
+   If Not GDragging and((Abs(Ev.X-E.X)>4)or(Abs(Ev.Y-E.Y)>4))Then GDragging:=True;
+   If GDragging Then Begin
+    I:=GTreeTop+(Ev.Y-GMainY1-2)div GTRowH;
+    N:=NIL;
+    If(Ev.X<GSplit)and(I>=1)and(I<=GVisN)and(I-GTreeTop<R)Then N:=GVis[I];
+    If(N<>NIL)and Not GDropOk(GDragNode,N,Inside)Then N:=NIL;
+    If N<>GDropTarget Then Begin
+     GDropTarget:=N;
+     GDrawTree;
+     If N<>NIL Then Begin
+      If Inside Then GSetStatus(Fr('De~poser dans "')+Fr(GLabel(N))+'"')
+                Else GSetStatus(Fr('De~poser apre`s "')+Fr(GLabel(N))+'"');
+     End
+      Else
+     GSetStatus(Fr('De~placement impossible a` cet endroit'));
+    End;
+    If(Ev.Y<GMainY1+4)and(GTreeTop>1)Then Begin
+     Dec(GTreeTop);
+     GDrawTree;
+    End;
+    If(Ev.Y>GMainY2-4)and(GTreeTop<GVisN-R+1)Then Begin
+     Inc(GTreeTop);
+     GDrawTree;
+    End;
+   End;
+  End;
+ Until(Ev.What=evUp)or(Ev.What=evKey);
+ N:=GDropTarget;
+ GDropTarget:=NIL;
+ GStatus:='';
+ If GDragging and(Ev.What=evUp)and(N<>NIL)Then GDropNode(GDragNode,N)
+  Else
+ Begin
+  GDrawTree;
+  GDrawStatus;
+ End;
+ GDragging:=False;
+ GDragNode:=NIL;
+End;
+
+Procedure GSplitMouse;
+Var
+ Ev:TGEvent;
+Begin
+ Repeat
+  GuWait(Ev);
+  If Ev.What=evMove Then Begin
+   GuBegin;
+   GDrawSplitter;
+   GuLine(Ev.X,GMainY1,Ev.X,GMainY2,ucDark);
+   GuEnd;
+  End;
+ Until(Ev.What=evUp)or(Ev.What=evKey);
+ If Ev.What=evUp Then GSplit:=Ev.X;
+ GRedrawAll;
+End;
+
+Procedure GToolbarMouse(I:Integer);
+Var
+ Ev:TGEvent;
+ In_:Boolean;
+Begin
+ If Not GCmdEnabled(TbCmd[I])Then Exit;
+ If GRunning Then Begin
+  GExec(TbCmd[I]);
+  Exit;
+ End;
+ GDrawTbButton(I,True);
+ Repeat
+  GuWait(Ev);
+ Until(Ev.What=evUp)or(Ev.What=evKey);
+ In_:=GuIn(Ev.X,Ev.Y,TbX1[I],18,TbX2[I],GTbY2-2)or(Ev.What=evKey);
+ GDrawTbButton(I,False);
+ If In_ Then Begin
+  If TbCmd[I]=cmAddMenu Then GAddMenuAt(TbX1[I],GTbY2)
+                        Else GExec(TbCmd[I]);
+ End;
+End;
+
+Procedure GHover(X,Y:Integer);
+Var
+ I,Old:Integer;
+Begin
+ I:=GTbAt(X,Y);
+ If I=GTbHot Then Exit;
+ Old:=GTbHot;
+ GTbHot:=I;
+ GuBegin;
+ If Old>0 Then GDrawTbButton(Old,False);
+ If I>0 Then Begin
+  GDrawTbButton(I,False);
+  GStatus:=Fr(TbTip[I]);
+ End
+  Else
+ GStatus:='';
+ GDrawStatus;
+ GuEnd;
+End;
+
+{ --- Execution des commandes ------------------------------------------- }
+
+Procedure GFocusPanel;
+Begin
+ If(GSel=NIL)or(PanelForm^.N=0)Then Exit;
+ GFocus:=1;
+ GDrawTreeRow(GVisIndex(GSel));
+ PanelForm^.Focus:=0;
+ If Not GFormNext(PanelForm,1)Then GFocus:=0;
+ GDrawTree;
+End;
+
+Procedure GListenerCmd(Cmd:Word);
+Var
+ S:String;
+Begin
+ Case Cmd of
+  cmLstClear:Begin
+   If GLstType(GSel)=lkTree Then CapClear
+    Else
+   Begin
+    ClearResults;
+    CapClear;
+   End;
+   GRedrawAll;
+  End;
+  cmLstCopy:GTableCopy;
+  cmLstCsv,cmExportCsv:Begin
+   S:='agrege.csv';
+   If GFileDialog('Exporter le rapport agre~ge~','CSV',True,S)Then Begin
+    If WriteAggregateCsv(S)Then GInfo('Rapport enregistre~ :|'+S)
+                           Else GError('Impossible de cre~er '+S);
+   End;
+  End;
+  cmLstGenHtml,cmHtml:Begin
+   If(Cmd=cmLstGenHtml)and(GSel<>NIL)Then S:=GGet(GSel,'FILE')
+                                     Else S:='';
+   If(S='')or(Cmd=cmHtml)Then Begin
+    If S=''Then S:='rapport.html';
+    If Not GFileDialog('Tableau de bord HTML','HTML;HTM',True,S)Then Exit;
+   End;
+   If HtmlReport(S)Then Begin
+    GSetStatus(Fr('Tableau de bord cre~e~ : ')+S);
+    GStatus:='';
+    OpenInBrowser(S);
+   End
+    Else
+   GError('Impossible de cre~er '+S);
+  End;
+  cmLstOpenFile:GViewFile(GGet(GSel,'FILE'),GGet(GSel,'FILE'));
+ End;
+End;
+
+Procedure GExec(Cmd:Word);
+Var
+ S:String;
+ N:PGNode;
+Begin
+ If GRunning Then Begin
+  Case Cmd of
+   cmStop:If StopSignal=0 Then StopSignal:=1
+                          Else StopSignal:=2;
+   cmShutdown:StopSignal:=2;
+  End;
+  Exit;
+ End;
+ If Not GCmdEnabled(Cmd)Then Exit;
+ Case Cmd of
+  cmNew:If GConfirmSave Then Begin
+   GSetRoot(GTplPlan(0));
+   GFileName:='';
+   GRedrawAll;
+  End;
+  cmOpen:GOpen;
+  cmMerge:GMerge;
+  cmReload:If GConfirmSave Then Begin
+   GModified:=False;
+   GOpenFile(GFileName);
+  End;
+  cmSave:GSave(False);
+  cmSaveAs:GSave(True);
+  cmExportJmx:Begin
+   S:=GFileName;
+   If S=''Then S:='plan.jmx'
+          Else S:=Copy(S,1,Length(S)-Length(GExtOf(S)))+'jmx';
+   If GFileDialog('Exporter au format JMeter','JMX',True,S)Then GSaveTo(S);
+  End;
+  cmPlanText:If GCompile(GRoot,False)Then Begin
+   GCapBegin;
+   PrintPlan;
+   GCapEnd;
+   GCapShow('Plan de test');
+  End;
+  cmQuit:If GConfirmSave Then GQuit:=True;
+  cmUndo:GUndo;
+  cmRedo:GRedo;
+  cmCut:If Not GFieldCmd(cmCut)Then GCutNode;
+  cmCopy:If Not GFieldCmd(cmCopy)Then GCopyNode;
+  cmPaste:If Not GFieldCmd(cmPaste)Then GPasteNode;
+  cmDelete:If Not GFieldCmd(cmDelete)Then GDeleteNode(True);
+  cmDup:GDupNode;
+  cmRename:GRename;
+  cmToggle:GToggle;
+  cmMoveUp:GMoveNode(-1);
+  cmMoveDown:GMoveNode(1);
+  cmExpandAll:GExpandAll(True);
+  cmCollapseAll:GExpandAll(False);
+  cmAddMenu:GAddMenuAt(GSplit div 2,GMainY1+20);
+  cmContext:GTreeMenu(GSplit div 2,GMainY1+20+(GVisIndex(GSel)-GTreeTop)*GTRowH);
+  cmFind:GFind;
+  cmFindNext:GFindNext;
+  cmReplace:GReplace;
+  cmClearFind:GClearFind;
+  cmStart:GRun(0);
+  cmStartNoPause:GRun(1);
+  cmValidate:GRun(2);
+  cmStartGroup:GRun(3);
+  cmClear:Begin
+   ClearResults;
+   CapClear;
+   GRedrawAll;
+  End;
+  cmOverrides:GOverridesDlg;
+  cmCheckPlan:GCompile(GRoot,True);
+  cmCharts:GChartScreen(0);
+  cmLoadJtl:Begin
+   S:='';
+   If GFileDialog('Charger un fichier de re~sultats','JTL;CSV',False,S)Then Begin
+    GCapBegin;
+    If LoadJtl(S)Then Begin
+     GCapEnd;
+     CapClear;
+     GSetStatus(Fr('Re~sultats charge~s : ')+S);
+     GStatus:='';
+     GRedrawAll;
+    End
+     Else
+    Begin
+     GCapEnd;
+     GCapShow('Chargement des re~sultats');
+    End;
+   End;
+  End;
+  cmHtml,cmExportCsv,cmLstClear..cmLstOpenFile:GListenerCmd(Cmd);
+  cmTextReport:Begin
+   GCapBegin;
+   ShowReport;
+   GCapEnd;
+   GCapShow('Rapport de synthe`se');
+  End;
+  cmLog:Begin
+   Flush(Output);
+   GViewFile('Journal d''exe~cution',GLogPath);
+  End;
+  cmTpl..cmTpl+3:If GConfirmSave Then Begin
+   GSetRoot(GTplPlan(Cmd-cmTpl));
+   GFileName:='';
+   GModified:=Cmd<>cmTpl;
+   GRedrawAll;
+  End;
+  cmTpl+4,cmSamplePlan:If GConfirmSave Then Begin
+   S:=GTempDir+'pmexemple.pmt';
+   GCapBegin;
+   If WriteSamplePlan(S)Then;
+   GCapEnd;
+   N:=GReadFile(S);
+   If N<>NIL Then Begin
+    GSetRoot(N);
+    GFileName:='';
+    GModified:=True;
+    GRedrawAll;
+   End;
+  End;
+  cmRecent..cmRecent+MaxRecent-1:If GConfirmSave Then GOpenFile(GRecent[Cmd-cmRecent+1]);
+  cmPrefs:GPrefsDlg;
+  cmOptToolbar:Begin
+   OptToolbar:=Not OptToolbar;
+   GSavePrefs;
+   GRedrawAll;
+  End;
+  cmOptOpenHtml:OptOpenHtml:=Not OptOpenHtml;
+  cmOptKeepBody:OptKeepBody:=Not OptKeepBody;
+  cmOptConfirm:OptConfirm:=Not OptConfirm;
+  cmFunctions:GFunctionsDlg;
+  cmWizard:GWizard;
+  cmHelp:GHelp(0);
+  cmKeys:GHelp(1);
+  cmCmdLine:GHelp(2);
+  cmWeb:OpenInBrowser('https://www.gladir.com/dev-cools');
+  cmAbout:GAbout;
+  cmChart..cmChart+gkLast-1:Begin
+   GChartKind:=Cmd-cmChart+1;
+   GDrawView;
+  End;
+  cmAdd+1..cmAdd+MaxTpl:GAddTpl(Cmd-cmAdd);
+  cmWrap+1..cmWrap+MaxTpl:GWrapTpl(Cmd-cmWrap);
+ End;
+ If Cmd in[cmOptOpenHtml,cmOptKeepBody,cmOptConfirm]Then GSavePrefs;
+End;
+
+{ --- Evenements --------------------------------------------------------- }
+
+Function GAltMenu(K:Word):Integer;
+Begin
+ Case K of
+  $2100:GAltMenu:=1;
+  $1200:GAltMenu:=2;
+  $1300:GAltMenu:=3;
+  $2D00:GAltMenu:=4;
+  $1F00:GAltMenu:=5;
+  $1800:GAltMenu:=6;
+  $1400:GAltMenu:=7;
+  $1E00:GAltMenu:=8;
+  Else GAltMenu:=0;
+ End;
+End;
+
+ { Raccourcis globaux. Retourne la commande ou 0. }
+Function GShortcut(K:Word;Sh:Byte):Word;
+Var
+ C:Word;
+Begin
+ C:=0;
+ Case K of
+  14:C:=cmNew;
+  15:C:=cmOpen;
+  19:C:=cmSave;
+  17:C:=cmQuit;
+  26:C:=cmUndo;
+  25:C:=cmRedo;
+  4:C:=cmDup;
+  20:C:=cmToggle;
+  6:C:=cmFind;
+  kbF3:C:=cmFindNext;
+  18:C:=cmStart;
+  kbF6:C:=cmStartNoPause;
+  kbF7:C:=cmValidate;
+  5:C:=cmClear;
+  7:C:=cmCharts;
+  12:C:=cmLog;
+  16:C:=cmPlanText;
+  kbF1:C:=cmHelp;
+  kbCtrlUp:C:=cmMoveUp;
+  kbCtrlDown:C:=cmMoveDown;
+ End;
+ GShortcut:=C;
+End;
+
+Procedure GMainKey(Var E:TGEvent);
+Var
+ K:Word;
+ R:LongInt;
+ C:Word;
+Begin
+ K:=E.Key;
+ If K=kbClosed Then Begin
+  GQuit:=True;
+  Exit;
+ End;
+ If(K=kbF10)and((E.Shift and ssShift)<>0)Then K:=kbF11;
+ Case K of
+  kbF10,kbF12:Begin
+   C:=GMenuBarRun(1);
+   If C>0 Then GExec(C);
+   Exit;
+  End;
+  kbF11:Begin
+   If GFocus=1 Then Begin
+    If(PanelForm^.Focus>0)Then
+     GFieldMenu(PanelForm,PanelForm^.Focus,PanelForm^.F[PanelForm^.Focus].X+20,
+                PanelForm^.F[PanelForm^.Focus].Y+16);
+   End
+    Else
+   GExec(cmContext);
+   Exit;
+  End;
+  kbF5:Begin
+   GRedrawAll;
+   Exit;
+  End;
+ End;
+ If GAltMenu(K)>0 Then Begin
+  C:=GMenuBarRun(GAltMenu(K));
+  If C>0 Then GExec(C);
+  Exit;
+ End;
+  { Panneau des proprietes }
+ If GFocus=1 Then Begin
+  Case K of
+   kbEsc:Begin
+    GFormBlur(PanelForm);
+    GFocus:=0;
+    GDrawTree;
+    Exit;
+   End;
+   kbTab,kbShiftTab:Begin
+    If(K=kbShiftTab)or((E.Shift and ssShift)<>0)Then Begin
+     If Not GFormNext(PanelForm,-1)Then Begin
+      GFormBlur(PanelForm);
+      GFocus:=0;
+      GDrawTree;
+     End;
+    End
+     Else
+    If Not GFormNext(PanelForm,1)Then Begin
+     GFormBlur(PanelForm);
+     If GViewY1>0 Then GFocus:=2
+                  Else GFocus:=0;
+     GDrawTree;
+     GDrawView;
+    End;
+    Exit;
+   End;
+  End;
+  R:=GFormKey(PanelForm,K,E.Shift);
+  If R>=frCmd Then Begin
+   GExec(R-frCmd);
+   Exit;
+  End;
+  If R<>frNone Then Exit;
+  If(K=kbUp)or(K=kbDown)Then Begin
+   If K=kbUp Then GFormNext(PanelForm,-1)
+             Else GFormNext(PanelForm,1);
+   Exit;
+  End;
+ End
+  Else
+ If GFocus=2 Then Begin
+  Case K of
+   kbTab,kbShiftTab,kbEsc:Begin
+    GFocus:=0;
+    GDrawTree;
+    GDrawView;
+    Exit;
+   End;
+  End;
+  If GViewKey(K)Then Exit;
+ End
+  Else
+ Begin
+   { Arbre }
+  Case K of
+   kbEnter,kbTab:Begin
+    GFocusPanel;
+    Exit;
+   End;
+   kbDel:Begin
+    GExec(cmDelete);
+    Exit;
+   End;
+   kbIns:Begin
+    GExec(cmAddMenu);
+    Exit;
+   End;
+   kbF2:Begin
+    GExec(cmRename);
+    Exit;
+   End;
+   24:Begin
+    GExec(cmCut);
+    Exit;
+   End;
+   3:Begin
+    GExec(cmCopy);
+    Exit;
+   End;
+   22:Begin
+    GExec(cmPaste);
+    Exit;
+   End;
+   8:Begin
+    GExec(cmReplace);
+    Exit;
+   End;
+   kbUp,kbDown,kbPgUp,kbPgDn,kbHome,kbEnd,kbLeft,kbRight,32,Ord('+'),Ord('-'),Ord('*'):Begin
+    GTreeKey(K,E.Shift);
+    Exit;
+   End;
+  End;
+ End;
+ C:=GShortcut(K,E.Shift);
+ If C>0 Then GExec(C);
+End;
+
+Procedure GMainMouse(Var E:TGEvent);
+Var
+ I:Integer;
+ R:LongInt;
+ C:Word;
+Begin
+ If E.What<>evDown Then Exit;
+ I:=GMenuBarAt(E.X,E.Y);
+ If I>0 Then Begin
+  C:=GMenuBarRun(I);
+  If C>0 Then GExec(C);
+  Exit;
+ End;
+ I:=GTbAt(E.X,E.Y);
+ If I>0 Then Begin
+  GToolbarMouse(I);
+  Exit;
+ End;
+ If(E.Y<GMainY1)or(E.Y>GMainY2)Then Exit;
+ If(E.X>=GSplit)and(E.X<=GSplit+3)Then Begin
+  GSplitMouse;
+  Exit;
+ End;
+ If E.X<GSplit Then Begin
+  GTreeMouse(E);
+  Exit;
+ End;
+  { Panneau }
+ If(GViewY1>0)and(E.Y>=GViewY1)and(GSel<>NIL)and(GSel^.Kind=nkListener)Then Begin
+  If GFocus=1 Then GFormBlur(PanelForm);
+  GViewMouse(E);
+  GDrawTree;
+  Exit;
+ End;
+ If GFocus=2 Then Begin
+  GFocus:=0;
+  GDrawView;
+ End;
+ R:=GFormMouse(PanelForm,E);
+ If R<>frNone Then Begin
+  If GFocus<>1 Then Begin
+   GFocus:=1;
+   GDrawTree;
+  End;
+  If R>=frCmd Then GExec(R-frCmd);
+ End;
+End;
+
+Procedure GRunEvent(Var E:TGEvent);
+Var
+ I:Integer;
+Begin
+ Case E.What of
+  evKey:Case E.Key of
+   kbClosed:Begin
+    StopSignal:=2;
+    GQuit:=True;
+   End;
+   kbEsc:If StopSignal=0 Then StopSignal:=1
+                         Else StopSignal:=2;
+   kbF5:GRedrawAll;
+   Else Begin
+    If GFocus=2 Then GViewKey(E.Key) Else
+    If(E.Key=kbUp)or(E.Key=kbDown)or(E.Key=kbPgUp)or(E.Key=kbPgDn)or(E.Key=kbHome)or(E.Key=kbEnd)or
+      (E.Key=kbLeft)or(E.Key=kbRight)or(E.Key=32)Then Begin
+     GFocus:=0;
+     GTreeKey(E.Key,E.Shift);
+    End
+     Else
+    If E.Key=kbTab Then Begin
+     If(GFocus=0)and(GViewY1>0)Then GFocus:=2
+                               Else GFocus:=0;
+     GDrawTree;
+     GDrawView;
+    End;
+   End;
+  End;
+  evMove:GHover(E.X,E.Y);
+  evDown:Begin
+   I:=GTbAt(E.X,E.Y);
+   If I>0 Then GToolbarMouse(I) Else
+   If(E.Y>=GMainY1)and(E.Y<=GMainY2)Then Begin
+    If E.X<GSplit-13 Then GTreeMouse(E) Else
+    If(GViewY1>0)and(E.Y>=GViewY1)and(GSel<>NIL)and(GSel^.Kind=nkListener)Then GViewMouse(E);
+   End;
+  End;
+ End;
+End;
+
+{ --- Boucle principale -------------------------------------------------- }
+
+Procedure GuiMain(Const FileName:String);
+Var
+ E:TGEvent;
+ {$IFDEF PMWINGUI}
+ CW:TWinHandle;
+ PL:Array[0..3] of LongWord;
+ {$ENDIF}
+Begin
+ New(PanelForm);
+ New(DlgForm);
+ New(FileForm);
+ FillChar(PanelForm^,SizeOf(TForm),0);
+ FillChar(DlgForm^,SizeOf(TForm),0);
+ FillChar(FileForm^,SizeOf(TForm),0);
+ GBuildMenus;
+ GLoadPrefs;
+ GRecentMenu;
+ GChartKind:=1;
+ GResTab:=1;
+ GSaveOvThreads:=OvThreads;
+ GSaveOvLoops:=OvLoops;
+ GSaveOvRampUp:=OvRampUp;
+ GSaveOvDuration:=OvDuration;
+ GUserNoTimers:=IgnoreTimers;
+ GLogPath:=GTempDir+'pmeter-gui.log';
+ Assign(Output,GLogPath);
+ {$I-}Rewrite(Output);{$I+}
+ GLogOk:=IOResult=0;
+ WriteLn('PMETER ',PMeterVersion,' - journal de l''interface graphique du ',DateTimeStr);
+ If Not GuOpen Then Begin
+  {$I-}Close(Output);{$I+}
+  If IOResult<>0 Then;
+  Assign(Output,'');
+  Rewrite(Output);
+  WriteLn('Le mode graphique n''est pas disponible : utilisation du menu en mode texte.');
+  Menu;
+  Exit;
+ End;
+ {$IFDEF PMWINGUI}
+  { Masque la console si elle a ete creee pour ce seul programme }
+ CW:=WinGetConsoleWindow;
+ If(CW<>0)and(WinGetConsoleProcessList(@PL,4)<=1)Then WinShowWindow(CW,0);
+ {$ENDIF}
+ GuiActive:=True;
+ GBuildToolbar;
+ If GSplit=0 Then GSplit:=GuW*36 div 100;
+ GLayout;
+ GRoot:=NIL;
+ If FileName<>''Then GOpenFile(GFullPath(FileName));
+ If GRoot=NIL Then Begin
+  GSetRoot(GTplPlan(0));
+  GFileName:='';
+ End;
+ GRedrawAll;
+ GQuit:=False;
+ Repeat
+  GuWait(E);
+  Case E.What of
+   evKey:GMainKey(E);
+   evDown:GMainMouse(E);
+   evMove:GHover(E.X,E.Y);
+  End;
+  If GQuit and GModified and GuClosed Then Begin
+    { Fenetre fermee : sauvegarde de secours }
+   If GWriteFile(GTempDir+'pmeter-recup.pmt',GRoot)Then
+    WriteLn('Plan non enregistre sauvegarde dans ',GTempDir,'pmeter-recup.pmt');
+  End;
+ Until GQuit;
+ GuiActive:=False;
+ GSavePrefs;
+ If Not GuClosed Then GuCloseGraph;
+ {$I-}Close(Output);{$I+}
+ If IOResult<>0 Then;
+ Assign(Output,'');
+ Rewrite(Output);
+ {$IFDEF PMWINGUI}
+ If CW<>0 Then WinShowWindow(CW,5);
+ {$ENDIF}
+End;
+
+{$ENDIF} { PMGUI }
+
 { -------------------------------------------------------------------
   Programme principal
   ------------------------------------------------------------------- }
@@ -8957,7 +18260,8 @@ End;
 Var
  I,ExitCode_:Integer;
  Param,Key,Value,PlanArg,ReportArg,SaveArg,ExportArg,SampleArg:String;
- CheckOnly,WantHtml,BadParam,Dash:Boolean;
+ CheckOnly,WantHtml,BadParam,Dash,WantGui,WantMenu:Boolean;
+ GuiPlan:String;
  P:Integer;
 
 Function NextValue:String;
@@ -8975,6 +18279,10 @@ BEGIN
  GroupCount:=0;
  CsvList:=NIL;
  GlobalHeaders:=NIL;
+ Listeners:=NIL;
+ LastItem:=NIL;
+ IgnoreTimers:=False;
+ ForceBody:=False;
  VarCount:=0;
  PlanLoaded:=False;
  VUCount:=0;
@@ -9045,9 +18353,16 @@ BEGIN
  CheckOnly:=False;
  WantHtml:=False;
  BadParam:=False;
+ WantGui:=False;
+ WantMenu:=False;
+ GuiPlan:='';
  ExitCode_:=0;
  If ParamCount=0 Then Begin
-  Menu;
+  {$IFDEF PMGUI}
+   GuiMain('');
+  {$ELSE}
+   Menu;
+  {$ENDIF}
   Halt(0);
  End;
  If(ParamStr(1)='/?')or(ParamStr(1)='--help')or(ParamStr(1)='-h')or(UpStr(ParamStr(1))='/HELP')Then Begin
@@ -9151,6 +18466,16 @@ BEGIN
     If Key='EXPORT'Then ExportArg:=NextValue Else
     If Key='SAMPLE'Then SampleArg:=NextValue Else
     If Key='REPORT'Then ReportArg:=NextValue Else
+    If Key='GUI'Then Begin
+     WantGui:=True;
+     If Value<>''Then GuiPlan:=Value Else
+     If(I<ParamCount)and Not(ParamStr(I+1)[1]in['/','-'])Then Begin
+      Inc(I);
+      GuiPlan:=ParamStr(I);
+     End;
+    End
+     Else
+    If(Key='MENU')or(Key='TEXT')or(Key='TEXTE')Then WantMenu:=True Else
     If Key='APDEX'Then Begin
      Value:=NextValue;
      ApdexT:=StrToLong(FieldOf(Value,',',1),500);
@@ -9164,6 +18489,18 @@ BEGIN
    End;
   End
    Else
+  {$IFDEF PMGUI}
+  If(GuiPlan='')and((UpStr(Copy(Param,Length(Param)-3,4))='.PMT')or
+                    (UpStr(Copy(Param,Length(Param)-3,4))='.JMX'))Then Begin
+   WantGui:=True;
+   GuiPlan:=Param;
+  End
+   Else
+  {$ELSE}
+  If(PlanArg='')and((UpStr(Copy(Param,Length(Param)-3,4))='.PMT')or
+                    (UpStr(Copy(Param,Length(Param)-3,4))='.JMX'))Then PlanArg:=Param
+   Else
+  {$ENDIF}
   Begin
    WriteLn('Parametre inconnu : ',Param);
    BadParam:=True;
@@ -9174,6 +18511,24 @@ BEGIN
   WriteLn('Utilisez PMETER /? pour obtenir de l''aide.');
   Halt(1);
  End;
+ If WantMenu Then Begin
+  ApplyVarOverrides;
+  Menu;
+  Halt(0);
+ End;
+ {$IFDEF PMGUI}
+ If WantGui Then Begin
+  GuiMain(GuiPlan);
+  Halt(0);
+ End;
+ {$ELSE}
+ If WantGui Then Begin
+  WriteLn('Interface graphique non disponible dans cette version : menu texte.');
+  ApplyVarOverrides;
+  Menu;
+  Halt(0);
+ End;
+ {$ENDIF}
  If WantHtml and(HtmlName='')Then HtmlName:='rapport.html';
  If(HtmlName<>'')and(Pos('.',HtmlName)=0)Then Begin
   {$I-}MkDir(HtmlName);{$I+}
