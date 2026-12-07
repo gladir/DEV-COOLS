@@ -956,7 +956,7 @@ Voici la liste des différents fichiers (les commandes) proposés dans DEV-COOLS
 		</tr>
 	    <tr>
 			<td><b>PMETER.PAS</b></td>
-			<td>Cette commande permet de faire des tests de charge.</td>
+			<td>Cette commande permet de faire des tests de charge et de performances HTTP/HTTPS, TCP, DNS, fichiers et programmes, à la manière de JMeter (plans .PMT et .JMX, résultats JTL, rapport HTML avec graphiques). Sous Windows et DOS, l'interface graphique (unité Graph) présente l'arbre du plan avec menus déroulants, menu contextuel, couper/copier/coller, ajout de tous les types d'éléments, récepteurs (rapports, arbre de résultats, graphiques) et boîtes de dialogue ; /MENU ouvre le menu texte.</td>
 		</tr>
 		<tr>
 			<td><b>POWFXC32.PAS</b></td>
